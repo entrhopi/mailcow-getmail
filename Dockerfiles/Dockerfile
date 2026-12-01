@@ -16,7 +16,9 @@ RUN apk add --update --no-cache python3 py3-pip py3-virtualenv tzdata \
 
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
-RUN pip install imapclient humanfriendly
+# Pinned: the script relies on imapclient's SocketTimeout (>= 2.1) and on humanfriendly's
+# parse_size; an unpinned install lets a future release break the container at build time.
+RUN pip install imapclient==4.3.0 humanfriendly==10.0
 
 USER appuser
 

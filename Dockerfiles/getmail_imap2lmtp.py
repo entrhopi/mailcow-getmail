@@ -14,6 +14,7 @@ import logging
 import sys
 import socket
 import struct
+import random
 
 import imapclient
 import configparser
@@ -33,9 +34,50 @@ THREAD_STALE_AFTER = int(os.environ.get('GETMAIL_THREAD_STALE_AFTER', '300')) # 
 EXIT_ON_UNHEALTHY  = int(os.environ.get('GETMAIL_EXIT_ON_UNHEALTHY',  '0'))   # seconds unhealthy before asking for a restart (0 = never)
 SHUTDOWN_TIMEOUT   = int(os.environ.get('GETMAIL_SHUTDOWN_TIMEOUT',   '20'))  # per-thread join budget, keep below compose's stop_grace_period
 
+# --- connection timeouts and retry backoff -----------------------------------------
+# imapclient's timeout defaults to None, i.e. a socket read that never returns. That is
+# the single most likely way an account thread ends up wedged forever with the container
+# looking healthy, so every connection gets explicit connect/read timeouts.
+IMAP_CONNECT_TIMEOUT = float(os.environ.get('GETMAIL_IMAP_CONNECT_TIMEOUT', '15'))
+IMAP_READ_TIMEOUT    = float(os.environ.get('GETMAIL_IMAP_READ_TIMEOUT',    '120'))
+CLAMD_TIMEOUT        = float(os.environ.get('GETMAIL_CLAMD_TIMEOUT',         '30'))
+CLAMD_RETRY_AFTER    = int(os.environ.get('GETMAIL_CLAMD_RETRY_AFTER',       '60'))   # scanner down: pause before refetching
+# smtplib's default timeout is None as well, so a Dovecot that accepts the connection and
+# says nothing stops the whole fetch round indefinitely. Note this cannot interrupt a DNS
+# lookup (getaddrinfo is not covered by a socket timeout) - the watchdog catches that one.
+DELIVERY_TIMEOUT     = float(os.environ.get('GETMAIL_DELIVERY_TIMEOUT',       '30'))
+# Backoff was 60 * n * n with no ceiling: after ten failures an account stayed silent for
+# over 100 minutes. Grow quadratically but cap it, and jitter so several accounts do not
+# retry in lockstep against the same provider.
+BACKOFF_STEP         = int(os.environ.get('GETMAIL_BACKOFF_STEP',           '60'))
+BACKOFF_MAX          = int(os.environ.get('GETMAIL_BACKOFF_MAX',           '900'))
+RECONNECT_DELAY      = float(os.environ.get('GETMAIL_RECONNECT_DELAY',       '2'))   # pause after a benign reconnect
+LOGIN_RETRY_AFTER    = int(os.environ.get('GETMAIL_LOGIN_RETRY_AFTER',     '900'))   # rejected credentials: retry slowly
+
 
 class ImapReconnect(Exception):
     """Benign signal: reconnect the IMAP IDLE session immediately, without backoff."""
+    pass
+
+
+class ClamdUnavailable(Exception):
+    """The virus scanner cannot be reached or answered nonsense.
+
+    Raised instead of the old silent 'return False': the message must be neither delivered
+    (it is unscanned) nor deleted (it would be lost), so it stays on the server and run()
+    backs off before trying the whole fetch round again.
+    """
+    pass
+
+
+class DownstreamUnavailable(Exception):
+    """At least one message could not be handed to Dovecot/LMTP (or SMTP) in this round.
+
+    The messages stay on the source server, so nothing is lost - but a fetch round that
+    delivered nothing must not look like a healthy idle loop, otherwise a broken LMTP is
+    invisible until someone notices mail piling up. run() catches it as a normal error and
+    applies the capped backoff.
+    """
     pass
 
 
@@ -72,6 +114,8 @@ class Getmail(threading.Thread):
         self.last_periodic_fetch = time.monotonic()
         self.last_activity = time.monotonic()   # read by Watchdog, written by mark_activity()
         self.in_backoff = False                 # waiting to retry is not the same as being stuck
+        self.login_rejected = False             # set when the server refused our credentials
+        self.undelivered_count = 0              # messages a fetch round could not hand over
         self.idle_check_timeout = 1
 
         self.imap_hostname        = configparser_file.get(       config_name, 'imap_hostname')
@@ -114,6 +158,16 @@ class Getmail(threading.Thread):
           except ImapReconnect as e:
             # Routine server-side IDLE timeout etc. -> reconnect right away, no penalty.
             logging.info("%s" % (e))
+            self.event.wait(RECONNECT_DELAY)   # without this a server that keeps dropping us is a hot loop
+            continue
+          except ClamdUnavailable as e:
+            # Not the mail server's fault: no point in tearing down a working IMAP session
+            # with escalating penalty, just give the scanner a minute and refetch.
+            logging.error("%s - retrying this account in %d s" % (e, CLAMD_RETRY_AFTER))
+            self.in_backoff = True
+            self.mark_activity()
+            self.event.wait(CLAMD_RETRY_AFTER)
+            self.in_backoff = False
             continue
           except Exception as e:
             logging.error("%s" % (e))
@@ -121,12 +175,22 @@ class Getmail(threading.Thread):
 
           if not self.exit_imap_idle_loop:
             self.exception_counter += 1
-            logging.error("restart thread in %s minutes (counter: %d)" % (self.exception_counter * self.exception_counter, self.exception_counter))
+            retry_in = self.retry_delay()
+            logging.error("restart thread in %d s (counter: %d)" % (retry_in, self.exception_counter))
             self.in_backoff = True
             self.mark_activity()
-            self.event.wait(60 * self.exception_counter * self.exception_counter )
+            self.event.wait(retry_in)
             self.in_backoff = False
             self.mark_activity()
+
+    def retry_delay(self):
+        # A rejected password or an expired app password is not a network hiccup: it will
+        # not start working on the eleventh try, and hammering the provider is how accounts
+        # get locked and IPs throttled. Hold those at a fixed slow rate.
+        if self.login_rejected:
+            return LOGIN_RETRY_AFTER + random.uniform(0, 60)
+        capped = min(BACKOFF_STEP * self.exception_counter * self.exception_counter, BACKOFF_MAX)
+        return int(capped + random.uniform(0, BACKOFF_STEP / 2))
 
     def mark_activity(self):
         # Called by the worker whenever it makes progress; the Watchdog decides with it
@@ -141,8 +205,24 @@ class Getmail(threading.Thread):
     def imap_start_connection(self):
         logging.info("Start Getmail - server: %s:%s, username: %s, ssl: %s" % (self.imap_hostname, self.imap_port, self.imap_username, self.imap_ssl))
 
-        self.imap = imapclient.IMAPClient(self.imap_hostname, port=self.imap_port, ssl=self.imap_ssl, use_uid=True)
-        login_status = self.imap.login(self.imap_username, self.imap_password).decode("utf-8")
+        # timeout= is essential: imapclient's default is None, so search()/fetch()/noop()
+        # can block forever on a half-dead connection. idle_check() temporarily drops the
+        # read timeout itself, so the IDLE loop is not affected by IMAP_READ_TIMEOUT.
+        self.imap = imapclient.IMAPClient(self.imap_hostname, port=self.imap_port, ssl=self.imap_ssl,
+                                          use_uid=True,
+                                          timeout=imapclient.SocketTimeout(IMAP_CONNECT_TIMEOUT, IMAP_READ_TIMEOUT))
+        self.login_rejected = False
+        try:
+            login_status = self.imap.login(self.imap_username, self.imap_password).decode("utf-8")
+        except imapclient.exceptions.LoginError as e:
+            self.login_rejected = True
+            self.close_connection_quietly()
+            raise Exception("IMAP login rejected for %s on %s (%s) - check password / app password / 2FA" % (self.imap_username, self.imap_hostname, e))
+        except Exception:
+            # A handshake that failed halfway still leaves a socket behind; leaking one per
+            # retry eventually exhausts the file descriptors on the host.
+            self.close_connection_quietly()
+            raise
         logging.info("Login - status: %s" % login_status)
 
         if not self.imap.has_capability('IDLE'):
@@ -169,8 +249,22 @@ class Getmail(threading.Thread):
 
     def imap_close_connection(self):
         if self.imap != None:
-          status_logout = self.imap.logout()
-          #logging.info("Close IMAP connection - status_logout: %s" % (status_logout))
+          try:
+            status_logout = self.imap.logout()
+            #logging.info("Close IMAP connection - status_logout: %s" % (status_logout))
+          except Exception as e:
+            # In most reconnect paths the connection is already gone; logging this as an
+            # error would bury the reason we reconnected in the first place.
+            logging.debug("IMAP logout failed (connection already gone): %s" % e)
+
+    def close_connection_quietly(self):
+        # Used when login or the handshake failed: drop the socket without pretending a
+        # clean logout is possible.
+        try:
+            if self.imap != None:
+                self.imap.logout()
+        except Exception:
+            pass
 
     def imap_idle(self):
         self.imap_start_connection()
@@ -183,20 +277,26 @@ class Getmail(threading.Thread):
         self.imap.idle()
 
         logging.info("Join infinite loop and wait for new mails, cancel with Ctrl-c")
-        while not self.exit_imap_idle_loop:
+        try:
+            while not self.exit_imap_idle_loop:
 
-            # Wait for up to x seconds for an IDLE response
-            # https://imapclient.readthedocs.io/en/2.1.0/advanced.html
-            self.mark_activity()
-            start_time_idle_check = time.monotonic()
-            responses = self.imap.idle_check(timeout=self.idle_check_timeout)
-            execution_time_idle_check = time.monotonic() - start_time_idle_check
+                # Wait for up to x seconds for an IDLE response
+                # https://imapclient.readthedocs.io/en/2.1.0/advanced.html
+                self.mark_activity()
+                start_time_idle_check = time.monotonic()
+                responses = self.imap.idle_check(timeout=self.idle_check_timeout)
+                execution_time_idle_check = time.monotonic() - start_time_idle_check
 
-            self.check_imap_idle_response(responses, execution_time_idle_check)
-
-        # End IDLE mode
-        self.imap.idle_done()
-        self.imap_close_connection()
+                self.check_imap_idle_response(responses, execution_time_idle_check)
+        finally:
+            # Every reconnect used to leak a logged-in session: an exception out of the loop
+            # skipped idle_done() and logout(), and providers cap the number of concurrent
+            # sessions per account, so the retries eventually stop working altogether.
+            try:
+                self.imap.idle_done()
+            except Exception as e:
+                logging.debug("idle_done during teardown: %s" % e)
+            self.imap_close_connection()
 
     def check_imap_idle_response(self, responses, execution_time_idle_check):
         #https://tools.ietf.org/html/rfc3501#page-71
@@ -217,8 +317,10 @@ class Getmail(threading.Thread):
 
         if responses == []:
             if (execution_time_idle_check < self.idle_check_timeout / 2):
-              #logging.info("TEST -- IMAP IDLE response: %s " % responses)
-              raise Exception('idle_check responded too quickly, something is wrong with the IMAP Idle connection (execution_time_idle_check: %s' % execution_time_idle_check)
+              # An idle_check that returns empty immediately means the connection is gone, not
+              # that the server had nothing to tell us. ImapReconnect: no penalty counter, but
+              # run() still pauses RECONNECT_DELAY so this cannot become a hot loop.
+              raise ImapReconnect('idle_check responded too quickly, something is wrong with the IMAP Idle connection (execution_time_idle_check: %s' % execution_time_idle_check)
             else:
               # default action, when everything is ok
               return
@@ -252,7 +354,45 @@ class Getmail(threading.Thread):
             self.imap.idle()
             self.check_imap_idle_response_counter_between_renew = 0
 
+    def clamd_scan_message(self, email_message):
+        """Scan one message over clamd's INSTREAM protocol.
+
+        Returns (virus_found, clamd_reply). Raises ClamdUnavailable when clamd cannot be
+        reached or the stream breaks: the caller must then neither deliver nor delete the
+        message. The old code returned False from inside the per-message loop, which
+        silently aborted the whole fetch round - with clamd down nothing was delivered at
+        all, and the IDLE loop carried on as if nothing had happened.
+        """
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            # Without a timeout a clamd that accepts the connection but never answers hangs
+            # this account thread forever; the watchdog would blame the IMAP connection.
+            s.settimeout(CLAMD_TIMEOUT)
+            try:
+                s.connect((self.clamd_hostname, self.clamd_port))
+            except OSError as e:
+                raise ClamdUnavailable("clamd %s:%s not reachable (%s: %s)" % (self.clamd_hostname, self.clamd_port, type(e).__name__, e))
+            try:
+                email_bytes = email_message.as_bytes()
+                #Send start frame
+                s.send(b'nINSTREAM\n')
+                # Calculate total length
+                total_length = len(email_bytes)
+                # Loop through each chunk and send with its length
+                for i in range(0, total_length, self.clamd_max_chunk_size):
+                  chunk = email_bytes[i:i+self.clamd_max_chunk_size]
+                  chunk_length = struct.pack(b'!L', len(chunk))
+                  s.send(chunk_length + chunk)
+                #Send end frame
+                s.send(struct.pack(b'!L', 0))
+                #Get result
+                result = s.recv(4096).decode("utf-8").strip()
+            except (socket.error, BrokenPipeError) as e:
+                raise ClamdUnavailable("sending message to clamd failed (%s: %s)" % (type(e).__name__, e))
+        virus_found = ("FOUND" in result)
+        return virus_found, result
+
     def imap_fetch_mail(self):
+        self.undelivered_count = 0
         #check if connection is still active
         try:
             self.imap.noop()
@@ -271,59 +411,39 @@ class Getmail(threading.Thread):
 
         for uid, message_data in self.imap.fetch(messages, parts).items():
           self.mark_activity()
+          delivered = False
           email_message = email.message_from_bytes(message_data[bytes(parts, "utf-8")])
           #logging.info("%s,%s,%s" % (uid, email_message.get('From'), email_message.get('Subject')) )
 
           # Scan the attachments for viruses
           virus_found = False
           if self.clamd_active:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-              #Connect to ClamAV
-              try:
-                s.connect((self.clamd_hostname, self.clamd_port))
-              except ConnectionRefusedError as e:
-                logging.error("Clamd (ConnectionRefusedError): %s" % (e))
-                return False
-              except socket.gaierror as e:
-                logging.error("Clamd (Server is not reachable): %s" % (e))
-                return False
-              #Send mail to check
-              try:
-                email_bytes = email_message.as_bytes()
-                #Send start frame
-                s.send(b'nINSTREAM\n')
-                # Calculate total length
-                total_length = len(email_bytes)
-                # Loop through each chunk and send with its length
-                for i in range(0, total_length, self.clamd_max_chunk_size):
-                  chunk = email_bytes[i:i+self.clamd_max_chunk_size]
-                  chunk_length = struct.pack(b'!L', len(chunk))
-                  s.send(chunk_length + chunk)
-                #Send end frame
-                s.send(struct.pack(b'!L', 0))
-                #Get result
-                result = s.recv(4096).decode("utf-8").strip()
-              except (socket.error, BrokenPipeError) as e:
-                logging.error(f"sending attachment to ClamAV: {e}")
-                return False
-              if result != None and "OK" in result:
-                virus_found = False
-              elif result != None and "FOUND" in result:
-                logging.info("%s,%s,%s, %s" % (uid, email_message.get('From'), email_message.get('Subject'), result) + " |Email infected with virus, not sending." )
-                virus_found = True
-              else:
-                logging.error("%s,%s,%s, %s" % (uid, email_message.get('From'), email_message.get('Subject'), result) + " |Error ClamAV." )
-                return False
+            virus_found, clamd_result = self.clamd_scan_message(email_message)
+            if "OK" not in clamd_result and not virus_found:
+                logging.error("%s,%s,%s, %s" % (uid, email_message.get('From'), email_message.get('Subject'), clamd_result) + " |Error ClamAV." )
+                raise ClamdUnavailable("clamd answered %r instead of OK/FOUND" % clamd_result)
+            if virus_found:
+                logging.info("%s,%s,%s, %s" % (uid, email_message.get('From'), email_message.get('Subject'), clamd_result) + " |Email infected with virus, not sending." )
 
           # Send mail if ok
           if virus_found:
             self.imap_delete_mail(uid)
+            delivered = True
           else:
             if self.deliver_mail(email_message):
               if self.imap_move_enable:
                 self.imap_move_mail(uid)
               else:
                 self.imap_delete_mail(uid)
+              delivered = True
+          if not delivered:
+            self.undelivered_count += 1
+
+        if self.undelivered_count:
+            # Every message of this round is still on the source server, so this is safe to
+            # retry - but say so loudly instead of returning False and idling on.
+            raise DownstreamUnavailable("%d message(s) could not be delivered to %s" %
+                                        (self.undelivered_count, self.send_protocol))
 
     def imap_delete_mail(self, uid):
         self.imap.delete_messages([uid])
@@ -358,12 +478,16 @@ class Getmail(threading.Thread):
         logging.info("LMTP deliver: start -- LMTP host: %s:%s" % (self.lmtp_hostname, self.lmtp_port))
         try:
           try:
-            lmtp = smtplib.LMTP(self.lmtp_hostname, self.lmtp_port)
+            lmtp = smtplib.LMTP(self.lmtp_hostname, self.lmtp_port, timeout=DELIVERY_TIMEOUT)
           except ConnectionRefusedError as e:
             logging.error("LMTP deliver (ConnectionRefusedError): %s" % (e))
             return False
           except socket.gaierror as e:
             logging.error("LMTP deliver (LMTP-Server is not reachable): %s" % (e))
+            return False
+          except OSError as e:
+            # socket.timeout is an OSError since 3.10: Dovecot accepted us but stayed silent
+            logging.error("LMTP deliver (%s): %s" % (type(e).__name__, e))
             return False
 
           if self.lmtp_debug:
@@ -381,7 +505,10 @@ class Getmail(threading.Thread):
             traceback.print_exc()
             return False
           finally:
-            lmtp.quit()
+            try:
+                lmtp.quit()
+            except Exception:
+                pass    # the connection is usually what failed; do not mask the real error
 
           try:
             email_from_decoded    = email.header.make_header(email.header.decode_header(email_message.get('From')))
@@ -404,12 +531,15 @@ class Getmail(threading.Thread):
         try:
 
           try:
-            smtp = smtplib.SMTP(self.smtp_hostname, self.smtp_port)
+            smtp = smtplib.SMTP(self.smtp_hostname, self.smtp_port, timeout=DELIVERY_TIMEOUT)
           except ConnectionRefusedError as e:
             logging.error("SMTP deliver (ConnectionRefusedError): %s" % (e))
             return False
           except socket.gaierror as e:
             logging.error("SMTP deliver (SMTP-Server is not reachable): %s" % (e))
+            return False
+          except OSError as e:
+            logging.error("SMTP deliver (%s): %s" % (type(e).__name__, e))
             return False
 
           if self.smtp_debug:
@@ -432,7 +562,10 @@ class Getmail(threading.Thread):
             traceback.print_exc()
             return False
           finally:
-            smtp.quit()
+            try:
+                smtp.quit()
+            except Exception:
+                pass
 
           try:
             email_from_decoded    = email.header.make_header(email.header.decode_header(email_message.get('From')))

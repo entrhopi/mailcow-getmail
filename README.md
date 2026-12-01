@@ -142,6 +142,38 @@ Tunables (defaults shown), all environment variables:
 Docker does not restart an unhealthy container by itself: either act on the health status (monitoring,
 or an autoheal sidecar), or set `GETMAIL_EXIT_ON_UNHEALTHY=900` and let the container restart itself.
 
+# Timeouts, backoff and fail-closed behaviour
+
+Every socket in the script now has an explicit timeout. This matters because both `imapclient` and
+`smtplib` default to `timeout=None`: a provider or a Dovecot that accepts the connection and then says
+nothing used to stop an account thread forever, with the container still reporting "Up".
+
+| Variable | Meaning |
+|---|---|
+| `GETMAIL_IMAP_CONNECT_TIMEOUT=15` | seconds to establish the IMAP connection |
+| `GETMAIL_IMAP_READ_TIMEOUT=120` | seconds to wait for an IMAP reply (`search`/`fetch`/`noop`); `idle_check` manages its own timeout and is unaffected |
+| `GETMAIL_DELIVERY_TIMEOUT=30` | seconds for the LMTP/SMTP handover of one message |
+| `GETMAIL_CLAMD_TIMEOUT=30` | seconds for one clamd scan |
+| `GETMAIL_CLAMD_RETRY_AFTER=60` | seconds to wait before refetching when clamd is unreachable |
+| `GETMAIL_BACKOFF_STEP=60` / `GETMAIL_BACKOFF_MAX=900` | retry backoff grows `step * n^2` but is capped, with jitter so accounts do not retry in lockstep |
+| `GETMAIL_LOGIN_RETRY_AFTER=900` | fixed slow retry while the server rejects the credentials |
+| `GETMAIL_RECONNECT_DELAY=2` | pause after a benign IDLE reconnect, so a server that keeps dropping us is not a hot loop |
+
+Three behaviour rules, all of them "fail closed but loudly":
+
+- **A bad account section does not take the others down.** A section missing `imap_password` is logged,
+  reported as unhealthy and skipped; the remaining accounts keep running. Fixing a typo does not need a
+  restart of the others, and the container will not restart itself over it.
+- **If clamd is unreachable, mail is neither delivered nor deleted.** It stays on the source server and is
+  retried. The old code returned silently from the middle of the fetch loop, so with clamd down nothing at
+  all was delivered and nothing visible happened.
+- **If Dovecot refuses a message, the round reports it** (`N message(s) could not be delivered to lmtp`)
+  and the account backs off instead of idling on as if all were well. Nothing is deleted until it is
+  delivered, so a retry is always safe.
+
+Note that a socket timeout cannot interrupt a DNS lookup (`getaddrinfo` is blocking): a wrong
+`lmtp_hostname` still blocks until the resolver gives up. The watchdog catches that as "no progress".
+
 # Credits
 
 - https://github.com/christianbur/getmail (original author)
