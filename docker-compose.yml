@@ -3,13 +3,31 @@ services:
     getmail:
       build: ./Dockerfiles     # for local build
       pull_policy: never
+      init: true               # PID 1: reaps zombies, forwards SIGTERM/SIGINT so shutdown is graceful
       environment:
         - TZ=${TZ}   # if you do not have a global TZ environment variable, use your TZ identifier (https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), e.g. TZ="Europe/Berlin"
       volumes:
         - ./conf/settings.ini:/app/settings.ini:ro
       restart: always
-      mem_limit: 100m
-      mem_reservation: 20m
+      stop_grace_period: 30s   # IMAP logout + LMTP/SMTP quit on shutdown; the default 10s can SIGKILL mid-delivery
+      mem_limit: 512m          # was 100m: one large message through fetch() + parse + clamd chunking OOM-kills the container, and restart: always turns that into a restart loop
+      mem_reservation: 64m
+      logging:
+        driver: json-file
+        options:
+          max-size: "10m"
+          max-file: "3"
+      # The script's watchdog thread rewrites /tmp/heartbeat every 30 s, but ONLY while every
+      # account thread is alive and has made progress in the last 300 s. One dead or wedged
+      # account therefore stops the file going stale -> unhealthy. restart: always cannot help
+      # a container that is alive but hung; this can (docker events / an autoheal sidecar acts
+      # on it, or set GETMAIL_EXIT_ON_UNHEALTHY=900 to let the script SIGTERM itself).
+      healthcheck:
+        test: ["CMD-SHELL", "find /tmp/heartbeat -mmin -2 | grep -q ."]
+        interval: 30s
+        timeout: 5s
+        retries: 3
+        start_period: 60s
       networks:
         network-getmail:
 

@@ -115,6 +115,33 @@ Alternatively, you can replace TZ=${TZ} with TZ="Europe/Berlin" in the docker-co
 If the TZ variable is not defined, the following error message appears when starting getmail:
 "WARNING: The TZ variable is not set. Defaulting to a blank string."
 
+# Liveness and healthcheck
+
+A watchdog thread rewrites `/tmp/heartbeat` every 30 seconds, but only while every account thread is
+alive AND has made progress in the last 300 seconds. The `healthcheck` in `docker-compose.yml` (and in
+the mailcow override) only looks at the age of that file:
+
+```
+test: ["CMD-SHELL", "find /tmp/heartbeat -mmin -2 | grep -q ."]
+```
+
+An account whose thread died (a server that does not offer IDLE, a config error) or is wedged in a
+socket read therefore makes the container `unhealthy` instead of leaving it silently "Up" - `restart:
+always` cannot detect that on its own. Status: `docker inspect --format '{{.State.Health.Status}}' <container>`.
+
+Tunables (defaults shown), all environment variables:
+
+| Variable | Meaning |
+|---|---|
+| `GETMAIL_HEARTBEAT_PATH=/tmp/heartbeat` | file the healthcheck looks at |
+| `GETMAIL_WATCHDOG_INTERVAL=30` | seconds between watchdog passes |
+| `GETMAIL_THREAD_STALE_AFTER=300` | seconds without progress before an account counts as stuck |
+| `GETMAIL_EXIT_ON_UNHEALTHY=0` | if > 0: seconds unhealthy before the container sends itself SIGTERM so the restart policy can act |
+| `GETMAIL_SHUTDOWN_TIMEOUT=20` | per-thread join budget on shutdown; keep it below `stop_grace_period` |
+
+Docker does not restart an unhealthy container by itself: either act on the health status (monitoring,
+or an autoheal sidecar), or set `GETMAIL_EXIT_ON_UNHEALTHY=900` and let the container restart itself.
+
 # Credits
 
 - https://github.com/christianbur/getmail (original author)

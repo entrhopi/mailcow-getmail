@@ -13,8 +13,24 @@ services:
         dovecot-mailcow:
           condition: service_started
       restart: always
+      init: true               # PID 1: reaps zombies, forwards SIGTERM/SIGINT so shutdown is graceful
+      stop_grace_period: 30s   # IMAP logout + LMTP quit on shutdown; the default 10s can SIGKILL mid-delivery
       mem_limit: 1g
       mem_reservation: 100m
+      logging:
+        driver: json-file
+        options:
+          max-size: "10m"
+          max-file: "3"
+      # Same as in docker-compose.yml: the script's watchdog rewrites /tmp/heartbeat every 30 s
+      # only while every account thread is alive and progressing, so a dead or wedged account
+      # makes this container unhealthy instead of leaving it silently "Up".
+      healthcheck:
+        test: ["CMD-SHELL", "find /tmp/heartbeat -mmin -2 | grep -q ."]
+        interval: 30s
+        timeout: 5s
+        retries: 3
+        start_period: 60s
       networks:
         mailcow-network:
           aliases:

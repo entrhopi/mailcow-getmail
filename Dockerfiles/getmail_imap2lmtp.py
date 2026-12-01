@@ -20,6 +20,19 @@ import configparser
 import humanfriendly
 from email.utils import parseaddr
 
+# --- liveness / heartbeat -----------------------------------------------------------
+# The container healthcheck (see docker-compose.yml) only looks at the mtime of
+# HEARTBEAT_PATH. The Watchdog below refreshes that file while every Getmail thread is
+# alive AND has made progress recently, so a thread that died (sys.exit on a server
+# without IDLE, a config error) or is stuck in a socket read (imapclient has no socket
+# timeout by default) turns the container UNHEALTHY instead of leaving it silently "Up".
+# Every value below is overridable per deployment without touching the code.
+HEARTBEAT_PATH     = os.environ.get('GETMAIL_HEARTBEAT_PATH',     '/tmp/heartbeat')
+WATCHDOG_INTERVAL  = int(os.environ.get('GETMAIL_WATCHDOG_INTERVAL',  '30'))  # seconds between checks
+THREAD_STALE_AFTER = int(os.environ.get('GETMAIL_THREAD_STALE_AFTER', '300')) # seconds without progress -> stuck
+EXIT_ON_UNHEALTHY  = int(os.environ.get('GETMAIL_EXIT_ON_UNHEALTHY',  '0'))   # seconds unhealthy before asking for a restart (0 = never)
+SHUTDOWN_TIMEOUT   = int(os.environ.get('GETMAIL_SHUTDOWN_TIMEOUT',   '20'))  # per-thread join budget, keep below compose's stop_grace_period
+
 
 class ImapReconnect(Exception):
     """Benign signal: reconnect the IMAP IDLE session immediately, without backoff."""
@@ -57,6 +70,8 @@ class Getmail(threading.Thread):
         self.print_lock = threading.Lock()
         self.last_renew_imap_idle_connection = time.monotonic()
         self.last_periodic_fetch = time.monotonic()
+        self.last_activity = time.monotonic()   # read by Watchdog, written by mark_activity()
+        self.in_backoff = False                 # waiting to retry is not the same as being stuck
         self.idle_check_timeout = 1
 
         self.imap_hostname        = configparser_file.get(       config_name, 'imap_hostname')
@@ -94,6 +109,7 @@ class Getmail(threading.Thread):
         while not self.exit_imap_idle_loop:
           try:
             self.event.wait(5)
+            self.mark_activity()
             self.imap_idle()
           except ImapReconnect as e:
             # Routine server-side IDLE timeout etc. -> reconnect right away, no penalty.
@@ -106,7 +122,16 @@ class Getmail(threading.Thread):
           if not self.exit_imap_idle_loop:
             self.exception_counter += 1
             logging.error("restart thread in %s minutes (counter: %d)" % (self.exception_counter * self.exception_counter, self.exception_counter))
+            self.in_backoff = True
+            self.mark_activity()
             self.event.wait(60 * self.exception_counter * self.exception_counter )
+            self.in_backoff = False
+            self.mark_activity()
+
+    def mark_activity(self):
+        # Called by the worker whenever it makes progress; the Watchdog decides with it
+        # whether this account is still working or wedged in a blocking call.
+        self.last_activity = time.monotonic()
 
     def imap_idle_stop(self):
         logging.info("IMAP_IDLE_STOP")
@@ -160,6 +185,7 @@ class Getmail(threading.Thread):
 
             # Wait for up to x seconds for an IDLE response
             # https://imapclient.readthedocs.io/en/2.1.0/advanced.html
+            self.mark_activity()
             start_time_idle_check = time.monotonic()
             responses = self.imap.idle_check(timeout=self.idle_check_timeout)
             execution_time_idle_check = time.monotonic() - start_time_idle_check
@@ -242,6 +268,7 @@ class Getmail(threading.Thread):
         #  email_message = email.message_from_bytes(message_data[b'RFC822'])
 
         for uid, message_data in self.imap.fetch(messages, parts).items():
+          self.mark_activity()
           email_message = email.message_from_bytes(message_data[bytes(parts, "utf-8")])
           #logging.info("%s,%s,%s" % (uid, email_message.get('From'), email_message.get('Subject')) )
 
@@ -427,6 +454,70 @@ class Getmail(threading.Thread):
 ########################################################################################################################
 
 
+class Watchdog(threading.Thread):
+    # Liveness reporter only: it never touches an IMAP connection. It refreshes
+    # HEARTBEAT_PATH while every Getmail thread looks healthy, and stays quiet
+    # about the file otherwise so the container healthcheck can see the problem.
+
+    def __init__(self, connections):
+        threading.Thread.__init__(self)
+        self.name = "Thread-watchdog"
+        self.connections = connections
+        self.event = threading.Event()
+        self.exit_watchdog_loop = False
+        self.unhealthy_for = 0
+        self.problems_reported = False
+
+    def run(self):
+        while not self.exit_watchdog_loop:
+            problems = self.check()
+
+            if problems:
+                self.unhealthy_for += WATCHDOG_INTERVAL
+                # shout once, then every 5 minutes, instead of every 30 seconds
+                if not self.problems_reported or self.unhealthy_for % 300 == 0:
+                    logging.error("UNHEALTHY for %d s: %s" % (self.unhealthy_for, "; ".join(problems)))
+                    self.problems_reported = True
+                if EXIT_ON_UNHEALTHY and self.unhealthy_for >= EXIT_ON_UNHEALTHY:
+                    # SIGTERM, not a hard exit: the main thread then runs its shutdown
+                    # path, and stop_grace_period covers the case where a hung thread
+                    # makes the join() wait out the clock.
+                    logging.error("unhealthy for %d s - sending SIGTERM so the restart policy can help" % self.unhealthy_for)
+                    os.kill(os.getpid(), signal.SIGTERM)
+                    self.unhealthy_for = 0
+            else:
+                if self.problems_reported:
+                    logging.info("healthy again")
+                self.unhealthy_for = 0
+                self.problems_reported = False
+                self.write_heartbeat()
+
+            self.event.wait(WATCHDOG_INTERVAL)
+
+    def check(self):
+        now = time.monotonic()
+        problems = []
+        for config_name, getmail in self.connections.items():
+            if not getmail.is_alive():
+                problems.append("%s: thread is dead" % config_name)
+            elif getmail.in_backoff:
+                continue    # deliberately waiting before a retry, not stuck
+            elif now - getmail.last_activity > THREAD_STALE_AFTER:
+                problems.append("%s: no progress for %d s (stuck connection?)" % (config_name, now - getmail.last_activity))
+        return problems
+
+    def write_heartbeat(self):
+        try:
+            with open(HEARTBEAT_PATH, 'w') as heartbeat_file:
+                heartbeat_file.write(datetime.datetime.now().isoformat(timespec='seconds') + "\n")
+        except OSError as e:
+            logging.error("heartbeat %s: %s" % (HEARTBEAT_PATH, e))
+
+    def stop(self):
+        self.exit_watchdog_loop = True
+        self.event.set()
+
+
 def start_getmail():
 
   configparser_file = get_configparser_file()
@@ -434,7 +525,12 @@ def start_getmail():
 
   for config_name in configparser_file.sections():
         all_connections[config_name] = Getmail(configparser_file, config_name)
+        all_connections[config_name].daemon = True   # a thread wedged in a blocking read must never keep the process alive
         all_connections[config_name].start()
+
+  watchdog = Watchdog(all_connections)
+  watchdog.daemon = True
+  watchdog.start()
 
   try:
     exit_program = False
@@ -447,11 +543,17 @@ def start_getmail():
         logging.error("%s" % (e))
         traceback.print_exc()
   finally:
+    watchdog.stop()   # stop refreshing /tmp/heartbeat the moment we begin shutting down
     logging.info("START: shutdown all IMAP connections")
     for config_name in all_connections:
       all_connections[config_name].imap_idle_stop()
-    for config_name in all_connections:
-      all_connections[config_name].join()
+    for config_name, getmail in all_connections.items():
+      # Bounded join: without a timeout a thread stuck in a blocking socket read hangs here,
+      # and Python would wait for that non-daemon thread again at interpreter exit - the
+      # container would never exit on its own and only Docker's SIGKILL would end it.
+      getmail.join(timeout=SHUTDOWN_TIMEOUT)
+      if getmail.is_alive():
+        logging.error("%s: still running after %d s, abandoning it (daemon thread, dies with the process)" % (config_name, SHUTDOWN_TIMEOUT))
     logging.info("END: shutdown all IMAP connections")
 
 
