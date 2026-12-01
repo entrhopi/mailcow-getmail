@@ -8,6 +8,10 @@ imap_move_enable:  False
 imap_move_folder:  getmail
 imap_sync_folder:  INBOX
 imap_ssl:          True
+#Safety net: force a full fetch every N seconds even if the server never sent the
+#IDLE "EXISTS" notification (some providers silently drop it, mail then piles up on
+#the server). 0 disables it and keeps the pure IDLE behaviour.
+imap_periodic_fetch_interval: 60
 
 #Only one is active: "lmtp" or "smtp"
 send_protocol:     lmtp

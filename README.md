@@ -63,6 +63,11 @@ imap_move_folder: getmail
 # "getmail" "getmail" is an existing folder in the IMAP source account
 ```
 
+Reliability options (from the 2026 upstream updates):
+- `imap_periodic_fetch_interval:` (default 60) — seconds between forced full fetches, even when the server sent no IDLE `EXISTS` notification. Some providers silently drop those notifications, then mail piles up on the server and is delivered late. Set to `0` for pure IDLE behaviour.
+- A malformed `From:` header no longer blocks delivery: the SMTP/LMTP envelope sender is validated and falls back to `lmtp_recipient:` / `smtp_recipient:`; the visible `From:` header is left untouched. Before, Dovecot rejected such mail with `501 Invalid FROM` on every retry.
+- A server-side IDLE timeout (`BYE timeout`) or a lost connection reconnects immediately instead of counting as an error and delaying the restart by counter² minutes.
+
 With 'lmtp_recipient:' you specify the destination imap account in mailcow. 
 
 
@@ -109,9 +114,6 @@ Alternatively, you can replace TZ=${TZ} with TZ="Europe/Berlin" in the docker-co
 
 If the TZ variable is not defined, the following error message appears when starting getmail:
 "WARNING: The TZ variable is not set. Defaulting to a blank string."
-
-
-
 
 # Credits
 
