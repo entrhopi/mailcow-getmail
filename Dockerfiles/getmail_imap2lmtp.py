@@ -146,8 +146,10 @@ class Getmail(threading.Thread):
         logging.info("Login - status: %s" % login_status)
 
         if not self.imap.has_capability('IDLE'):
-            logging.error("Server doesn't support IDLE!!")
-            sys.exit()
+            # sys.exit() here only killed THIS thread: the process stayed in signal.pause(),
+            # Docker reported the container as Up and no mail flowed. Raise instead, so run()
+            # logs it and retries with backoff.
+            raise Exception("IMAP server %s does not offer IDLE, cannot fetch" % self.imap_hostname)
 
 #        if self.imap_debug:
 #          self.imap.debug = True
@@ -459,10 +461,11 @@ class Watchdog(threading.Thread):
     # HEARTBEAT_PATH while every Getmail thread looks healthy, and stays quiet
     # about the file otherwise so the container healthcheck can see the problem.
 
-    def __init__(self, connections):
+    def __init__(self, connections, broken_accounts=None):
         threading.Thread.__init__(self)
         self.name = "Thread-watchdog"
         self.connections = connections
+        self.broken_accounts = broken_accounts if broken_accounts is not None else {}
         self.event = threading.Event()
         self.exit_watchdog_loop = False
         self.unhealthy_for = 0
@@ -470,7 +473,7 @@ class Watchdog(threading.Thread):
 
     def run(self):
         while not self.exit_watchdog_loop:
-            problems = self.check()
+            problems, restartable = self.check()
 
             if problems:
                 self.unhealthy_for += WATCHDOG_INTERVAL
@@ -478,7 +481,7 @@ class Watchdog(threading.Thread):
                 if not self.problems_reported or self.unhealthy_for % 300 == 0:
                     logging.error("UNHEALTHY for %d s: %s" % (self.unhealthy_for, "; ".join(problems)))
                     self.problems_reported = True
-                if EXIT_ON_UNHEALTHY and self.unhealthy_for >= EXIT_ON_UNHEALTHY:
+                if EXIT_ON_UNHEALTHY and restartable and self.unhealthy_for >= EXIT_ON_UNHEALTHY:
                     # SIGTERM, not a hard exit: the main thread then runs its shutdown
                     # path, and stop_grace_period covers the case where a hung thread
                     # makes the join() wait out the clock.
@@ -495,16 +498,22 @@ class Watchdog(threading.Thread):
             self.event.wait(WATCHDOG_INTERVAL)
 
     def check(self):
+        # Returns (problems, restartable). "problems" is everything wrong, and any of it makes
+        # the container unhealthy. "restartable" is the subset a restart could plausibly fix:
+        # a bad config section never is, so restarting on that would only crash-loop.
         now = time.monotonic()
-        problems = []
+        problems = list(self.broken_accounts.values())
+        restartable = False
         for config_name, getmail in self.connections.items():
             if not getmail.is_alive():
                 problems.append("%s: thread is dead" % config_name)
+                restartable = True
             elif getmail.in_backoff:
                 continue    # deliberately waiting before a retry, not stuck
             elif now - getmail.last_activity > THREAD_STALE_AFTER:
                 problems.append("%s: no progress for %d s (stuck connection?)" % (config_name, now - getmail.last_activity))
-        return problems
+                restartable = True
+        return problems, restartable
 
     def write_heartbeat(self):
         try:
@@ -521,14 +530,35 @@ class Watchdog(threading.Thread):
 def start_getmail():
 
   configparser_file = get_configparser_file()
+  if configparser_file is None:
+    # No config, nothing to fetch and nothing to watch. Exit with a clear message instead of
+    # an AttributeError on None.sections() further down.
+    logging.error("no usable settings.ini, exiting")
+    sys.exit(1)
+
   all_connections = {}
+  broken_accounts = {}   # config_name -> reason; those accounts were never started
 
   for config_name in configparser_file.sections():
-        all_connections[config_name] = Getmail(configparser_file, config_name)
-        all_connections[config_name].daemon = True   # a thread wedged in a blocking read must never keep the process alive
-        all_connections[config_name].start()
+        try:
+            # The config keys are read in Getmail.__init__, in THIS thread. A single account
+            # section missing imap_hostname or imap_password (or a bad clamd_max_chunk_size)
+            # used to raise here and take the whole process down - every other account went
+            # with it, and restart: always turned one typo into a crash loop.
+            getmail = Getmail(configparser_file, config_name)
+        except Exception as e:
+            broken_accounts[config_name] = "%s: account not started, unusable config section (%s: %s)" % (config_name, type(e).__name__, e)
+            logging.error(broken_accounts[config_name])
+            continue
+        all_connections[config_name] = getmail
+        getmail.daemon = True   # a thread wedged in a blocking read must never keep the process alive
+        getmail.start()
 
-  watchdog = Watchdog(all_connections)
+  if not all_connections:
+    logging.error("no account in settings.ini could be started, exiting")
+    sys.exit(1)
+
+  watchdog = Watchdog(all_connections, broken_accounts)
   watchdog.daemon = True
   watchdog.start()
 
