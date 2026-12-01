@@ -4,7 +4,7 @@ services:
       pull_policy: never
       build: /opt/mailcow-getmail/Dockerfiles
       environment:
-        - TZ=${TZ}
+        - TZ=${TZ:-Europe/Berlin}
       volumes:
         - /opt/mailcow-getmail/conf/settings.ini:/app/settings.ini:ro
       depends_on:

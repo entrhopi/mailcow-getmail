@@ -16,6 +16,9 @@ imap_periodic_fetch_interval: 60
 #Only one is active: "lmtp" or "smtp"
 send_protocol:     lmtp
 
+# The recipient of the ACTIVE protocol is required and must be a real mailbox on the receiving
+# server: Dovecot refuses mail for a mailbox that does not exist, getmail then keeps the message
+# on the source server and retries it forever. A section without it is refused at startup now.
 lmtp_hostname:     dovecot-mailcow
 lmtp_port:         24
 lmtp_debug:        False

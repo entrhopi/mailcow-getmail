@@ -5,7 +5,7 @@ services:
       pull_policy: never
       init: true               # PID 1: reaps zombies, forwards SIGTERM/SIGINT so shutdown is graceful
       environment:
-        - TZ=${TZ}   # if you do not have a global TZ environment variable, use your TZ identifier (https://en.wikipedia.org/wiki/List_of_tz_database_time_zones), e.g. TZ="Europe/Berlin"
+        - TZ=${TZ:-Europe/Berlin}   # falls back to Europe/Berlin; set TZ in your environment (https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) to change it
       volumes:
         - ./conf/settings.ini:/app/settings.ini:ro
       restart: always

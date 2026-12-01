@@ -101,7 +101,9 @@ else
 
 TZ variable:
 
-The TZ vairable defines the time zone. I have defined the variable in the file /etc/default/locale (reboot may be necessary afterwards)
+Both compose files use `TZ=${TZ:-Europe/Berlin}`, so the container gets a sane time zone even when
+your host has none set. To use a different one, define TZ in the environment - I keep mine in
+/etc/default/locale (reboot may be necessary afterwards):
 
 ```
 # cat /etc/default/locale
@@ -110,10 +112,10 @@ LANGUAGE="en_US:en"
 TZ="Europe/Berlin"
 ```
 
-Alternatively, you can replace TZ=${TZ} with TZ="Europe/Berlin" in the docker-compose.yml. 
-
-If the TZ variable is not defined, the following error message appears when starting getmail:
-"WARNING: The TZ variable is not set. Defaulting to a blank string."
+In the mailcow setup the variable normally comes from `mailcow.conf` (mailcow generates `.env` from
+it), so the fallback rarely applies there. Before the default existed, a missing variable produced
+"WARNING: The TZ variable is not set. Defaulting to a blank string." and the container logged with
+UTC timestamps while the rest of mailcow used local time.
 
 # Liveness and healthcheck
 

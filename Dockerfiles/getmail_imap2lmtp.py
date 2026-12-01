@@ -136,13 +136,26 @@ class Getmail(threading.Thread):
 
         self.lmtp_hostname        = configparser_file.get(       config_name, 'lmtp_hostname', fallback="localhost")
         self.lmtp_port            = configparser_file.getint(    config_name, 'lmtp_port', fallback=24)
-        self.lmtp_recipient       = configparser_file.get(       config_name, 'lmtp_recipient', fallback="local@localhost")
+        self.lmtp_recipient       = configparser_file.get(       config_name, 'lmtp_recipient', fallback=None)
         self.lmtp_debug           = configparser_file.getboolean(config_name, 'lmtp_debug', fallback=False)
 
         self.smtp_hostname        = configparser_file.get(       config_name, 'smtp_hostname', fallback="localhost")
         self.smtp_port            = configparser_file.getint(    config_name, 'smtp_port', fallback=25)
-        self.smtp_recipient       = configparser_file.get(       config_name, 'smtp_recipient', fallback="local@localhost")
+        self.smtp_recipient       = configparser_file.get(       config_name, 'smtp_recipient', fallback=None)
         self.smtp_debug           = configparser_file.getboolean(config_name, 'smtp_debug', fallback=False)
+
+        # The delivery target is not optional.  It used to default to "local@localhost", so a
+        # section that forgot lmtp_recipient handed every message to an address Dovecot rejects:
+        # the mail stayed on the source server and the account retried it forever.  Raise here
+        # instead - start_getmail() turns this into one clear "account not started" line.
+        self.send_protocol = self.send_protocol.lower()
+        if self.send_protocol not in ("lmtp", "smtp"):
+            raise ValueError("send_protocol %r is neither 'lmtp' nor 'smtp'" % self.send_protocol)
+        self.delivery_recipient = self.lmtp_recipient if self.send_protocol == "lmtp" else self.smtp_recipient
+        if self.delivery_recipient is None:
+            raise ValueError("no %s_recipient configured, which send_protocol: %s requires" % (self.send_protocol, self.send_protocol))
+        if "@" not in self.delivery_recipient:
+            raise ValueError("%s_recipient %r does not look like a mailbox address" % (self.send_protocol, self.delivery_recipient))
 
         self.clamd_active         = configparser_file.getboolean(config_name, 'clamd_active', fallback=False)
         self.clamd_hostname       = configparser_file.get(       config_name, 'clamd_hostname', fallback="clamd")
