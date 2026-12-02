@@ -33,7 +33,7 @@ HEARTBEAT_PATH     = os.environ.get('GETMAIL_HEARTBEAT_PATH',     '/tmp/heartbea
 WATCHDOG_INTERVAL  = int(os.environ.get('GETMAIL_WATCHDOG_INTERVAL',  '30'))  # seconds between checks
 THREAD_STALE_AFTER = int(os.environ.get('GETMAIL_THREAD_STALE_AFTER', '300')) # seconds without progress -> stuck
 EXIT_ON_UNHEALTHY  = int(os.environ.get('GETMAIL_EXIT_ON_UNHEALTHY',  '0'))   # seconds unhealthy before asking for a restart (0 = never)
-SHUTDOWN_TIMEOUT   = int(os.environ.get('GETMAIL_SHUTDOWN_TIMEOUT',   '20'))  # per-thread join budget, keep below compose's stop_grace_period
+SHUTDOWN_TIMEOUT   = int(os.environ.get('GETMAIL_SHUTDOWN_TIMEOUT',   '35'))  # per-thread join budget; must exceed GETMAIL_IDLE_CHECK_TIMEOUT (an in-flight idle_check() cannot be interrupted) and stay below compose's stop_grace_period
 
 # --- connection timeouts and retry backoff -----------------------------------------
 # imapclient's timeout defaults to None, i.e. a socket read that never returns. That is
@@ -54,6 +54,23 @@ BACKOFF_STEP         = int(os.environ.get('GETMAIL_BACKOFF_STEP',           '60'
 BACKOFF_MAX          = int(os.environ.get('GETMAIL_BACKOFF_MAX',           '900'))
 RECONNECT_DELAY      = float(os.environ.get('GETMAIL_RECONNECT_DELAY',       '2'))   # pause after a benign reconnect
 LOGIN_RETRY_AFTER    = int(os.environ.get('GETMAIL_LOGIN_RETRY_AFTER',     '900'))   # rejected credentials: retry slowly
+# How long idle_check() waits for an IDLE notification before returning empty. It used to be
+# 1 s, so every account thread woke up once a second forever - one syscall per second per
+# account - mostly to notice the shutdown flag. idle_check() returns as soon as the server
+# says anything, so a larger value costs nothing while mail arrives; it only delays shutdown
+# and the periodic safety fetch by up to this many seconds. Keep it well below
+# GETMAIL_THREAD_STALE_AFTER, which is how long a thread may go without marking progress
+# before the watchdog calls it stuck.
+IDLE_CHECK_TIMEOUT   = float(os.environ.get('GETMAIL_IDLE_CHECK_TIMEOUT',   '30'))
+
+# --- build stamp ---------------------------------------------------------------------
+# After a restart - by hand, by the restart policy, or by a watchdog SIGTERM - there is no way
+# to tell which build is running, and "did my change land?" is the first question in every
+# report. The Dockerfile bakes the version into this file at build time (the release workflow
+# passes it, or `docker compose build --build-arg GETMAIL_BUILD="$(git describe --always --dirty --tags)"
+# for a local build), and the script logs it once at startup. A missing file or the literal
+# 'unknown' means the image was built without --build-arg GETMAIL_BUILD=..., which is not an error.
+BUILDINFO_PATH       = os.environ.get('GETMAIL_BUILDINFO_PATH', '/app/buildinfo')
 
 # --- config file and reload at runtime ----------------------------------------------
 # conf/settings.ini is generated from mailcow's database, so it changes when an account is
@@ -133,7 +150,6 @@ class Getmail(threading.Thread):
         self.in_backoff = False                 # waiting to retry is not the same as being stuck
         self.login_rejected = False             # set when the server refused our credentials
         self.undelivered_count = 0              # messages a fetch round could not hand over
-        self.idle_check_timeout = 1
 
         self.imap_hostname        = configparser_file.get(       config_name, 'imap_hostname')
         self.imap_port            = configparser_file.getint(    config_name, 'imap_port')
@@ -148,6 +164,14 @@ class Getmail(threading.Thread):
         # IDLE 'EXISTS' notification (some servers silently drop them -> mail piles up
         # on the server and is only delivered late). 0 disables it (pure IDLE behaviour).
         self.imap_periodic_fetch_interval = configparser_file.getint(config_name, 'imap_periodic_fetch_interval', fallback=60)
+        # Seconds one idle_check() waits before returning empty (see IDLE_CHECK_TIMEOUT above).
+        # Only set this per account for a server that is known to be slow with IDLE notifications.
+        self.idle_check_timeout = configparser_file.getfloat(config_name, 'imap_idle_check_interval', fallback=IDLE_CHECK_TIMEOUT)
+        if self.idle_check_timeout < 1:
+            # idle_check(0) returns straight away, and check_imap_idle_response() reads an empty
+            # round that fast as a dead connection - the account would reconnect in a hot loop.
+            logging.warning("%s: imap_idle_check_interval %s is below 1 s, using 1 s" % (config_name, self.idle_check_timeout))
+            self.idle_check_timeout = 1.0
 
         self.send_protocol        = configparser_file.get(       config_name, 'send_protocol', fallback="lmtp")
 
@@ -312,12 +336,19 @@ class Getmail(threading.Thread):
 
                 # Wait for up to x seconds for an IDLE response
                 # https://imapclient.readthedocs.io/en/2.1.0/advanced.html
+                # Once a shutdown was asked for, wait only a moment: idle_check() is a blocking
+                # read that cannot be interrupted, so with a 30 s wait this thread would still be
+                # inside it when the main thread gives up joining (SHUTDOWN_TIMEOUT) and Docker's
+                # stop_grace_period would cut it off before it could idle_done() and logout().
+                wait_now = 1 if self.exit_imap_idle_loop else self.idle_check_timeout
                 self.mark_activity()
                 start_time_idle_check = time.monotonic()
-                responses = self.imap.idle_check(timeout=self.idle_check_timeout)
+                responses = self.imap.idle_check(timeout=wait_now)
                 execution_time_idle_check = time.monotonic() - start_time_idle_check
 
                 self.check_imap_idle_response(responses, execution_time_idle_check)
+                if self.exit_imap_idle_loop:
+                    break
         finally:
             # Every reconnect used to leak a logged-in session: an exception out of the loop
             # skipped idle_done() and logout(), and providers cap the number of concurrent
@@ -870,6 +901,18 @@ def config_reload_handler(reload_requested):
     return handler
 
 
+def read_build_version():
+    """Return the build stamp baked into the image, or None if there is none."""
+    version = os.environ.get('GETMAIL_BUILD', '')
+    if not version:
+        try:
+            with open(BUILDINFO_PATH, 'r') as buildinfo:
+                version = buildinfo.read().strip()
+        except OSError:
+            return None
+    return version or None
+
+
 def start_getmail():
 
   configparser_file, stamp = read_config()
@@ -944,5 +987,11 @@ if __name__ == "__main__":
       format='%(asctime)s - %(threadName)s - %(levelname)s: %(message)s',
       level=logging.INFO
     )
+
+    version = read_build_version()
+    if version and version != 'unknown':
+        logging.info("getmail-imap2lmtp build: %s" % version)
+    else:
+        logging.info("getmail-imap2lmtp build: no stamp (build with --build-arg GETMAIL_BUILD=... to get one)")
 
     start_getmail()

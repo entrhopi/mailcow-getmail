@@ -23,13 +23,14 @@ Install:
    cp /opt/mailcow-getmail/conf/settings.ini.example  /opt/mailcow-getmail/conf/settings.ini
    vi /opt/mailcow-getmail/conf/settings.ini
   ```
-- Start mailcow and getmail.
+- Build the image and start mailcow and getmail.
   ```
    cd /opt/mailcow-getmail
-   docker compose build 
+   docker compose build getmail && docker compose up -d
    cd /opt/mailcow-dockerized
    docker compose  up -d
   ```
+  The image can also be pulled instead of built - see [Releases and the image](#releases-and-the-image).
  - Now check the logs from getmail
    ```
    docker compose logs getmail-mailcow
@@ -258,7 +259,7 @@ Tunables (defaults shown), all environment variables:
 | `GETMAIL_WATCHDOG_INTERVAL=30` | seconds between watchdog passes |
 | `GETMAIL_THREAD_STALE_AFTER=300` | seconds without progress before an account counts as stuck |
 | `GETMAIL_EXIT_ON_UNHEALTHY=0` | if > 0: seconds unhealthy before the container sends itself SIGTERM so the restart policy can act |
-| `GETMAIL_SHUTDOWN_TIMEOUT=20` | per-thread join budget on shutdown; keep it below `stop_grace_period` |
+| `GETMAIL_SHUTDOWN_TIMEOUT=35` | per-thread join budget on shutdown. It must be **larger than `GETMAIL_IDLE_CHECK_TIMEOUT`** (an in-flight `idle_check()` is a blocking read that nothing can interrupt) and **smaller than `stop_grace_period`** in the compose file, which is 45s |
 
 Docker does not restart an unhealthy container by itself: either act on the health status (monitoring,
 or an autoheal sidecar), or set `GETMAIL_EXIT_ON_UNHEALTHY=900` and let the container restart itself.
@@ -279,6 +280,7 @@ nothing used to stop an account thread forever, with the container still reporti
 | `GETMAIL_BACKOFF_STEP=60` / `GETMAIL_BACKOFF_MAX=900` | retry backoff grows `step * n^2` but is capped, with jitter so accounts do not retry in lockstep |
 | `GETMAIL_LOGIN_RETRY_AFTER=900` | fixed slow retry while the server rejects the credentials |
 | `GETMAIL_RECONNECT_DELAY=2` | pause after a benign IDLE reconnect, so a server that keeps dropping us is not a hot loop |
+| `GETMAIL_IDLE_CHECK_TIMEOUT=30` | seconds one `idle_check()` waits before returning empty; also `imap_idle_check_interval` per account in settings.ini |
 
 Three behaviour rules, all of them "fail closed but loudly":
 
@@ -294,6 +296,75 @@ Three behaviour rules, all of them "fail closed but loudly":
 
 Note that a socket timeout cannot interrupt a DNS lookup (`getaddrinfo` is blocking): a wrong
 `lmtp_hostname` still blocks until the resolver gives up. The watchdog catches that as "no progress".
+
+The IDLE wait used to be 1 second (`self.idle_check_timeout = 1`), so every account thread woke up
+once a second forever - one syscall per second per account, mostly to notice the shutdown flag. It is
+30 seconds now, configurable with `GETMAIL_IDLE_CHECK_TIMEOUT` globally or `imap_idle_check_interval`
+per account. `idle_check()` returns as soon as the server sends anything, so mail is still delivered
+immediately; the only cost is that a shutdown or a periodic safety fetch can be up to 30 seconds late.
+Do not set it near `GETMAIL_THREAD_STALE_AFTER` (the watchdog reads "no progress for N seconds" as
+stuck), and do not set it below 1 - an `idle_check(0)` that comes back empty is read as a dead
+connection, and the account reconnects in a loop. The one real cost is shutdown: a thread already
+inside a 30 second `idle_check()` cannot be woken up, so `GETMAIL_SHUTDOWN_TIMEOUT` (35s) and
+`stop_grace_period` (45s) were raised to cover one full wait. If you set a larger
+`imap_idle_check_interval`, raise both with it, or the log ends with
+`<account>: still running after N s, abandoning it` and Docker's SIGKILL does the logout.
+
+# Which build is running?
+
+Every start logs one line saying what is in the container:
+
+```
+2026-12-02 17:44:03,112 - MainThread - INFO: getmail-imap2lmtp build: v1.0.0-3-g1357e0c-dirty
+```
+
+That matters because the image is built locally (`pull_policy: never`), so the image and the compose
+file are a matched pair and can drift apart silently - on 2026-12-02 a container ran an image built
+before the config path moved to `/app/conf/settings.ini` while the compose file already mounted the
+new location, and the only clue was a crash loop. The stamp is baked in as `ARG GETMAIL_BUILD` by the
+[release workflow](.github/workflows/release.yml) (the tag, or the commit sha for an untagged build),
+and read back from `/app/buildinfo` at startup.
+
+For a local build, pass the stamp yourself so the log tells you which checkout is running:
+
+```
+cd /opt/mailcow-getmail && git pull
+docker compose build --build-arg GETMAIL_BUILD="$(git describe --always --dirty --tags)" getmail
+```
+
+`--dirty` means the working tree had uncommitted changes, so a hand-patched container is visible from
+the log. `docker compose build` cannot work that out on its own, because the build context is
+`./Dockerfiles` and holds no `.git`.
+
+If the line says `no stamp`, the image was built with a plain `docker compose build` and no
+`--build-arg`. Override the path of the stamp file with `GETMAIL_BUILDINFO_PATH`, or set
+`GETMAIL_BUILD` in the environment to stamp a running container without rebuilding the image.
+
+# Releases and the image
+
+[.github/workflows/release.yml](.github/workflows/release.yml) runs on every push to `main`. If the
+commit message contains one of the keywords `#major`, `#minor` or `#patch`, the workflow computes the
+next version from the highest tag in the repository, pushes that tag, and publishes the image:
+
+```
+git commit -m 'Fall back to COPY + DELETE when the server lacks MOVE (#patch)'
+git push
+# -> tag v1.0.1 created, image ghcr.io/entrhopi/mailcow-getmail:1.0.1 and :latest pushed
+```
+
+A commit without a keyword is still built, but only as `:edge`, so there is always a current image
+without pretending it is a release. Write `[skip release]` in the message to hold a commit back from
+being tagged. If several keywords appear, `#major` wins over `#minor` over `#patch`; if the computed
+tag already exists the run fails rather than moving a published tag.
+
+To run a published image instead of building one, replace the `build:` block of the service with an
+`image:` line:
+
+```
+  image: ghcr.io/entrhopi/mailcow-getmail:1.0.1
+```
+
+Pin a version rather than `:latest` if you want to decide when the container changes.
 
 # Credits
 

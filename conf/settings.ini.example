@@ -14,6 +14,12 @@ imap_ssl:          True
 #IDLE "EXISTS" notification (some providers silently drop it, mail then piles up on
 #the server). 0 disables it and keeps the pure IDLE behaviour.
 imap_periodic_fetch_interval: 60
+#How many seconds one IMAP IDLE wait lasts before the account thread checks its own state again
+#and goes back to waiting. 30 is the default; the old value was 1, which woke every account
+#thread once a second for no reason. Raising it only delays shutdown and the safety fetch above
+#by up to this many seconds - new mail is still delivered the moment the server sends the
+#IDLE notification. Set it per account only for a provider that is slow with IDLE.
+imap_idle_check_interval: 30
 
 #Only one is active: "lmtp" or "smtp"
 send_protocol:     lmtp

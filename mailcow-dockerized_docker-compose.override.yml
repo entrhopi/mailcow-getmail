@@ -1,8 +1,9 @@
 services:
 
     getmail-mailcow:
-      pull_policy: never
-      build: /opt/mailcow-getmail/Dockerfiles
+      build: /opt/mailcow-getmail/Dockerfiles   # for local build
+      pull_policy: never                        # ... or pull the published image: replace these two
+                                                #     lines with image: ghcr.io/entrhopi/mailcow-getmail:latest
       environment:
         - TZ=${TZ:-Europe/Berlin}
         # true = follow settings.ini at runtime without restarting the container (see README)
@@ -17,7 +18,7 @@ services:
           condition: service_started
       restart: always
       init: true               # PID 1: reaps zombies, forwards SIGTERM/SIGINT so shutdown is graceful
-      stop_grace_period: 30s   # IMAP logout + LMTP quit on shutdown; the default 10s can SIGKILL mid-delivery
+      stop_grace_period: 45s   # IMAP logout + LMTP quit on shutdown; must exceed GETMAIL_SHUTDOWN_TIMEOUT (35s), which covers one in-flight idle_check
       mem_limit: 1g
       mem_reservation: 100m
       logging:

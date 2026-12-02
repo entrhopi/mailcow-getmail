@@ -1,0 +1,95 @@
+name: release
+
+# A commit on the default branch whose message contains #major, #minor or #patch becomes a
+# release: the workflow computes the next semver tag from the highest tag that exists, pushes
+# it, and builds Dockerfiles/Dockerfile with that version baked in as the build stamp the
+# script logs at startup. Any other commit on the default branch is still built, but only as
+# :edge, so there is always a current image without pretending it is a release.
+#
+#   git commit -m 'Fall back to COPY + DELETE when the server lacks MOVE (#patch)'
+#
+# One keyword per commit is the rule; if several appear, #major wins over #minor over #patch.
+# Write [skip release] in a message to hold a commit back from being tagged.
+
+on:
+  push:
+    branches: [main]
+  # manual run from the Actions tab -> "Run workflow". It changes nothing in the repository (no
+  # tag is created, the bump step finds no keyword), so it is the cheap way to check that the
+  # buildx / ghcr login / push steps work before trusting a push to do it.
+  workflow_dispatch:
+
+permissions:
+  contents: write      # push the tag
+  packages: write      # push the image to ghcr.io
+
+env:
+  IMAGE: ghcr.io/${{ github.repository }}   # ghcr.io/<owner>/mailcow-getmail
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.bump.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0          # the tag list, not just the tip
+
+      - id: bump
+        run: |
+          msg="$(git log -1 --pretty=%B "$GITHUB_SHA")"
+          printf 'commit message:\n%s\n' "$msg"
+          keyword=""
+          if printf '%s' "$msg" | grep -qF '[skip release]'; then
+            echo "commit says [skip release], no tag"
+          elif printf '%s' "$msg" | grep -qE '(^|[^[:alnum:]_])#major([^[:alnum:]_]|$)'; then keyword=major
+          elif printf '%s' "$msg" | grep -qE '(^|[^[:alnum:]_])#minor([^[:alnum:]_]|$)'; then keyword=minor
+          elif printf '%s' "$msg" | grep -qE '(^|[^[:alnum:]_])#patch([^[:alnum:]_]|$)'; then keyword=patch
+          fi
+          echo "keyword: ${keyword:-none}"
+          if [ -z "$keyword" ]; then
+            echo "no #major/#minor/#patch in the commit message -> the image is built as :edge only"
+            exit 0
+          fi
+          # v-prefixed or bare, whichever is used; sort -V handles 1.9.0 < 1.10.0.
+          highest="$(git tag -l 'v[0-9]*' '[0-9]*' | sed 's/^v//' | sort -V | tail -1)"
+          if [ -z "$highest" ]; then major=0; minor=0; patch=0
+          else
+            major="${highest%%.*}"
+            rest="${highest#*.}"
+            minor="${rest%%.*}"
+            patch="${rest##*.}"
+          fi
+          case "$keyword" in
+            major) major=$((major+1)); minor=0; patch=0 ;;
+            minor) minor=$((minor+1)); patch=0 ;;
+            patch) patch=$((patch+1)) ;;
+          esac
+          version="v$major.$minor.$patch"
+          if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
+            echo "tag $version already exists - refusing to move it. Use a different keyword or delete the tag." >&2
+            exit 1
+          fi
+          # the tag carries the v, the image tag does not: ghcr.io/.../mailcow-getmail:1.0.1
+          echo "version=${version#v}" >> "$GITHUB_OUTPUT"
+          git tag "$version"
+          git push origin "refs/tags/$version"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: Dockerfiles
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ steps.bump.outputs.version || 'edge' }}
+            ${{ env.IMAGE }}:latest
+          build-args:
+            GETMAIL_BUILD=${{ steps.bump.outputs.version || github.sha }}
