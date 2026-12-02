@@ -137,7 +137,7 @@ accounts, i.e. the `imapsync` table), `generate_config.sh` writes the whole conf
 ```
 cd /opt/mailcow-getmail
 ./generate_config.sh
-docker compose restart getmail        # or: cd /opt/mailcow-dockerized && docker compose up -d getmail-mailcow
+# no restart needed - a running getmail picks the file up within 30 s, see below
 ```
 
 It reads `/opt/mailcow-dockerized/mailcow.conf` for the mysql credentials and writes one section per job
@@ -147,6 +147,8 @@ generated file and a hand-written one can be compared line by line. Two delibera
 `lmtp_recipient:` line in `[DEFAULT]` stays commented out (every `[JOB_...]` section gets its own), and the
 `smtp_*` block (`piler`) is commented out because `send_protocol: lmtp` is what is active. The file is created
 `chmod 600`. Re-running the script overwrites `conf/settings.ini`, so edit the mailcow UI rather than the file.
+The new file is built next to the old one and moved into place with `mv`, which is atomic: a running
+getmail either sees the complete old file or the complete new one, never a half-written one.
 
 **Why `active = 0`.** mailcow runs the jobs it stores with `active = 1` itself, through its own imapsync
 runner. A job you want getmail to fetch has to stay switched off in the UI, otherwise both sides pull from
@@ -168,6 +170,71 @@ that cannot work:
   implicit TLS (`imap_ssl: True`) or nothing, so the section is written with `imap_ssl: False` plus a
   `# WARNING:` line saying the credentials and the mail travel unencrypted. Give the account an SSL port
   (993) in mailcow rather than ignoring that warning.
+
+# Adding or changing accounts without restarting the container
+
+The switch is `CONFIG_AUTOUPDATE`, and it is **off** both in the app and in both compose files - without it
+the file is read once at startup and every change needs a container restart, as before. Set it to `true` in
+the compose file you use and a running container follows settings.ini, which is what makes a cronjob around
+`generate_config.sh` useful:
+
+```
+# /etc/cron.d/mailcow-getmail - accounts added in the mailcow UI are picked up within 10 minutes
+# (needs CONFIG_AUTOUPDATE=true in the compose file, otherwise only a restart reads the new file)
+*/10 * * * * root /opt/mailcow-getmail/generate_config.sh > /dev/null 2>&1
+```
+
+What happens per section on a reload:
+
+| Change in settings.ini | Effect |
+|---|---|
+| new section | that account starts, the others keep their IDLE session |
+| section removed | its thread is asked to stop; it finishes the message it is delivering, logs out and ends |
+| any value changed (password, host, folder, `lmtp_recipient`) | that one account reconnects |
+| comment, blank line or key order changed | nothing - the comparison is on the values an account actually reads |
+
+Nothing is delivered twice and nothing is lost by stopping an account: the flag is checked between fetch
+rounds, so a thread always finishes the message it is in the middle of handing over.
+
+Three things a bad reload cannot do:
+
+* **fail to parse** (a truncated file, a stray `[`) - the error is logged and the running accounts are left
+  alone;
+* **stop everything** - a file with no account section at all is refused with `settings.ini has no account
+  section at all - keeping the N running account(s) as they are`;
+* **be read half-written** - the content has to be identical across re-reads before it is applied. With
+  `generate_config.sh` this is only a safety net (it writes a temp file and `mv`s it), but it protects a
+  hand-edited file or a generator that still uses `>`.
+
+Tunables (defaults shown):
+
+| Variable | Meaning |
+|---|---|
+| `CONFIG_AUTOUPDATE=false` | `true` follows settings.ini at runtime; `false` (the default) reads it once at startup and ignores SIGHUP |
+| `GETMAIL_CONFIG_RELOAD_INTERVAL=30` | seconds between re-reads; `0` means only SIGHUP reloads |
+| `GETMAIL_CONFIG_SETTLE_WAIT=0.5` | re-read gap used to check the file is not still being written |
+| `GETMAIL_CONFIG_FILE=/app/conf/settings.ini` | the script always uses that path; set the variable only to run it outside its container |
+
+Apply a change immediately instead of waiting for the interval:
+
+```
+docker kill --signal=HUP getmail          # or: docker kill --signal=HUP getmail-mailcow
+```
+
+With `CONFIG_AUTOUPDATE=false` that signal is answered with `SIGHUP ignored` instead of a reload - the
+handler exists so the signal cannot kill the container.
+
+Two consequences of that, both already set in the compose files:
+
+* the **whole `conf` directory** is mounted (`./conf:/app/conf:rw`), not the single file. A bind mount follows
+  the inode, so with a file mount an `mv` on the host would be invisible to the running container forever.
+  `rw` also leaves the door open for the container to rewrite the file itself.
+* the file must be readable by uid 2999, the user the container runs as. `generate_config.sh` chowns it to
+  `2999:2999` when run as root (mode stays 600, so it is readable by the container and by root only).
+
+A section that cannot be started (missing `imap_password`, bad `clamd_max_chunk_size`) is reported as
+`account not started, unusable config section (...)`, makes the container unhealthy, and is retried when its
+settings change - not every 30 seconds.
 
 # Liveness and healthcheck
 

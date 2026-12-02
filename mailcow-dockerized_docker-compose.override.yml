@@ -5,8 +5,11 @@ services:
       build: /opt/mailcow-getmail/Dockerfiles
       environment:
         - TZ=${TZ:-Europe/Berlin}
+        # true = follow settings.ini at runtime without restarting the container (see README)
+        - CONFIG_AUTOUPDATE=false
       volumes:
-        - /opt/mailcow-getmail/conf/settings.ini:/app/settings.ini:ro
+        # the whole conf directory, so generate_config.sh can replace settings.ini with an mv
+        - /opt/mailcow-getmail/conf:/app/conf:rw
       depends_on:
         clamd-mailcow:
           condition: service_healthy
@@ -22,9 +25,7 @@ services:
         options:
           max-size: "10m"
           max-file: "3"
-      # Same as in docker-compose.yml: the script's watchdog rewrites /tmp/heartbeat every 30 s
-      # only while every account thread is alive and progressing, so a dead or wedged account
-      # makes this container unhealthy instead of leaving it silently "Up".
+      # the script's watchdog keeps /tmp/heartbeat fresh only while every account thread progresses
       healthcheck:
         test: ["CMD-SHELL", "find /tmp/heartbeat -mmin -2 | grep -q ."]
         interval: 30s

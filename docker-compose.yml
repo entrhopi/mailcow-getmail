@@ -6,8 +6,11 @@ services:
       init: true               # PID 1: reaps zombies, forwards SIGTERM/SIGINT so shutdown is graceful
       environment:
         - TZ=${TZ:-Europe/Berlin}   # falls back to Europe/Berlin; set TZ in your environment (https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) to change it
+        # true = follow settings.ini at runtime without restarting the container (see README)
+        - CONFIG_AUTOUPDATE=false
       volumes:
-        - ./conf/settings.ini:/app/settings.ini:ro
+        # the whole conf directory, so generate_config.sh can replace settings.ini with an mv
+        - ./conf:/app/conf:rw
       restart: always
       stop_grace_period: 30s   # IMAP logout + LMTP/SMTP quit on shutdown; the default 10s can SIGKILL mid-delivery
       mem_limit: 512m          # was 100m: one large message through fetch() + parse + clamd chunking OOM-kills the container, and restart: always turns that into a restart loop
@@ -17,11 +20,7 @@ services:
         options:
           max-size: "10m"
           max-file: "3"
-      # The script's watchdog thread rewrites /tmp/heartbeat every 30 s, but ONLY while every
-      # account thread is alive and has made progress in the last 300 s. One dead or wedged
-      # account therefore stops the file going stale -> unhealthy. restart: always cannot help
-      # a container that is alive but hung; this can (docker events / an autoheal sidecar acts
-      # on it, or set GETMAIL_EXIT_ON_UNHEALTHY=900 to let the script SIGTERM itself).
+      # the script's watchdog keeps /tmp/heartbeat fresh only while every account thread progresses
       healthcheck:
         test: ["CMD-SHELL", "find /tmp/heartbeat -mmin -2 | grep -q ."]
         interval: 30s

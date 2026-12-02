@@ -15,6 +15,7 @@ import sys
 import socket
 import struct
 import random
+import hashlib
 
 import imapclient
 import configparser
@@ -53,6 +54,22 @@ BACKOFF_STEP         = int(os.environ.get('GETMAIL_BACKOFF_STEP',           '60'
 BACKOFF_MAX          = int(os.environ.get('GETMAIL_BACKOFF_MAX',           '900'))
 RECONNECT_DELAY      = float(os.environ.get('GETMAIL_RECONNECT_DELAY',       '2'))   # pause after a benign reconnect
 LOGIN_RETRY_AFTER    = int(os.environ.get('GETMAIL_LOGIN_RETRY_AFTER',     '900'))   # rejected credentials: retry slowly
+
+# --- config file and reload at runtime ----------------------------------------------
+# conf/settings.ini is generated from mailcow's database, so it changes when an account is
+# added in the mailcow UI. CONFIG_AUTOUPDATE=true follows it at runtime: a new account starts,
+# a removed one stops and a changed one reconnects - without restarting the container and
+# dropping every other IDLE session. It is off by default, and off in both compose files too: without
+# it the file is read once at startup and any change needs a container restart, as it always was.
+CONFIG_AUTOUPDATE      = os.environ.get('CONFIG_AUTOUPDATE', 'false').strip().lower() not in ('false', '0', 'no', 'off', '')
+CONFIG_RELOAD_INTERVAL = int(os.environ.get('GETMAIL_CONFIG_RELOAD_INTERVAL', '30'))  # seconds; 0 = reload only on SIGHUP
+CONFIG_SETTLE_WAIT     = float(os.environ.get('GETMAIL_CONFIG_SETTLE_WAIT',   '0.5')) # re-read gap, see read_config_stable()
+
+# The config file is always /app/conf/settings.ini. The compose files mount the whole conf
+# directory rather than the single file - a bind mount follows the inode, and generate_config.sh
+# replaces the file with mv - so it sits one level deeper than the old './settings.ini'.
+# GETMAIL_CONFIG_FILE exists only for running the script outside its container.
+CONFIG_PATH            = os.environ.get('GETMAIL_CONFIG_FILE', '/app/conf/settings.ini')
 
 
 class ImapReconnect(Exception):
@@ -211,7 +228,7 @@ class Getmail(threading.Thread):
         self.last_activity = time.monotonic()
 
     def imap_idle_stop(self):
-        logging.info("IMAP_IDLE_STOP")
+        logging.info("IMAP_IDLE_STOP %s" % self.name)
         self.exit_imap_idle_loop = True
         self.event.set()
 
@@ -655,7 +672,8 @@ class Watchdog(threading.Thread):
         now = time.monotonic()
         problems = list(self.broken_accounts.values())
         restartable = False
-        for config_name, getmail in self.connections.items():
+        # list(): a config reload adds and removes entries from this dict concurrently.
+        for config_name, getmail in list(self.connections.items()):
             if not getmail.is_alive():
                 problems.append("%s: thread is dead" % config_name)
                 restartable = True
@@ -664,6 +682,10 @@ class Watchdog(threading.Thread):
             elif now - getmail.last_activity > THREAD_STALE_AFTER:
                 problems.append("%s: no progress for %d s (stuck connection?)" % (config_name, now - getmail.last_activity))
                 restartable = True
+        if not self.connections:
+            # Nothing running is not "healthy": the heartbeat would keep being refreshed and
+            # the container would look fine while delivering nothing.
+            problems.append("no account thread is running (settings.ini has no usable section?)")
         return problems, restartable
 
     def write_heartbeat(self):
@@ -678,46 +700,219 @@ class Watchdog(threading.Thread):
         self.event.set()
 
 
+class AccountRegistry:
+    # Owns the running account threads and keeps them in step with settings.ini. The two
+    # dicts the Watchdog was handed are mutated in place, so a reload never has to touch the
+    # Watchdog: a section that disappears stops its thread and drops out of "connections",
+    # a section that appears is started and added.
+
+    def __init__(self):
+        self.connections = {}      # config_name -> Getmail thread
+        self.broken_accounts = {}  # config_name -> reason; unhealthy, but a restart cannot fix it
+        self.settings = {}         # config_name -> effective values, the fingerprint of what runs
+        self.applied_stamp = None  # sha256 of the settings.ini content currently applied
+
+    def wanted_settings(self, configparser_file):
+        # dict(section) already contains everything inherited from [DEFAULT], which is what
+        # Getmail.__init__ reads. So the fingerprint changes exactly when a value an account
+        # uses changes, and not when a comment or the key order changes.
+        return {config_name: dict(configparser_file[config_name]) for config_name in configparser_file.sections()}
+
+    def apply(self, configparser_file):
+        """Start what is new, stop what is gone, reconnect what changed. Returns a summary, or
+        None when the change was refused or there was nothing to do."""
+        wanted = self.wanted_settings(configparser_file)
+        if not wanted:
+            # A regenerated file that lost every section (half-written, or a WHERE clause that
+            # matched nothing) must not stop working accounts. Refuse the change instead.
+            logging.error("settings.ini has no account section at all - keeping the %d running account(s) as they are" % len(self.connections))
+            return None
+
+        added     = [n for n in wanted if n not in self.settings]
+        gone      = [n for n in self.settings if n not in wanted]
+        # "not in self.broken_accounts" keeps the two lists disjoint: a broken section whose
+        # settings changed belongs to "repaired", and starting it twice would leave two threads
+        # fetching the same account.
+        changed   = [n for n in wanted if n in self.settings and n not in self.broken_accounts and wanted[n] != self.settings[n]]
+        repaired  = [n for n in self.broken_accounts if n in wanted and wanted[n] != self.settings.get(n)]
+        forgotten = [n for n in self.broken_accounts if n not in wanted]
+
+        if not (added or gone or changed or repaired or forgotten):
+            return None
+
+        for config_name in gone:
+            self.stop_account(config_name, "section removed from settings.ini")
+        for config_name in changed:
+            # A changed password, host or folder needs a fresh connection; there is no way to
+            # re-login in place without racing the thread that owns the socket.
+            self.stop_account(config_name, "settings changed")
+        for config_name in forgotten:
+            del self.broken_accounts[config_name]
+
+        for config_name in added + changed + repaired:
+            # A stopped-but-wedged thread may still be alive here. It cannot deliver twice:
+            # its exit_imap_idle_loop is set, so it never starts another fetch round.
+            self.start_account(configparser_file, config_name)
+
+        # Broken sections are remembered by fingerprint as well, so an unchanged typo is not
+        # retried (and logged) every 30 seconds.
+        self.settings = wanted
+        return "%d started, %d reconnected, %d removed, %d running, %d broken" % (
+            len(added) + len(repaired), len(changed), len(gone), len(self.connections), len(self.broken_accounts))
+
+    def start_account(self, configparser_file, config_name):
+        try:
+            # The config keys are read here, in the calling thread. A section missing
+            # imap_hostname or imap_password (or a bad clamd_max_chunk_size) must not take the
+            # other accounts down with it - restart: always turns one typo into a crash loop.
+            getmail = Getmail(configparser_file, config_name)
+        except Exception as e:
+            self.broken_accounts[config_name] = "%s: account not started, unusable config section (%s: %s)" % (config_name, type(e).__name__, e)
+            logging.error(self.broken_accounts[config_name])
+            return False
+        self.broken_accounts.pop(config_name, None)
+        self.connections[config_name] = getmail
+        getmail.daemon = True   # a thread wedged in a blocking read must never keep the process alive
+        getmail.start()
+        return True
+
+    def stop_account(self, config_name, reason):
+        getmail = self.connections.pop(config_name, None)
+        if getmail is None:
+            return
+        logging.info("%s: stopping account thread (%s)" % (config_name, reason))
+        getmail.imap_idle_stop()   # sets the flag and wakes any backoff wait
+        # The thread leaves run() after the message it is in the middle of delivering, so
+        # nothing is lost and nothing is delivered twice. Joining here would block the reload
+        # loop for SHUTDOWN_TIMEOUT per account, so a short-lived thread does it instead.
+        threading.Thread(target=self.join_stopped, args=(config_name, getmail), daemon=True).start()
+
+    def join_stopped(self, config_name, getmail):
+        getmail.join(timeout=SHUTDOWN_TIMEOUT)
+        if getmail.is_alive():
+            logging.error("%s: account thread still running %d s after being stopped, abandoning it (daemon thread, dies with the process)" % (config_name, SHUTDOWN_TIMEOUT))
+
+
+def read_config():
+    """Read the config file once and return (parser, sha256 of its bytes), or (None, None).
+
+    The bytes are read a single time and parsed from that buffer, so the hash describes
+    exactly what was parsed: no window where the file is replaced between hashing and parse.
+    """
+    try:
+        with open(CONFIG_PATH, 'rb') as config_file:
+            raw = config_file.read()
+    except OSError as e:
+        logging.error("cannot read %s: %s" % (CONFIG_PATH, e))
+        return None, None
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError as e:
+        logging.error("%s is not valid utf-8: %s" % (CONFIG_PATH, e))
+        return None, None
+    configparser_file = configparser.ConfigParser(interpolation=None)
+    try:
+        configparser_file.read_string(text)
+    except configparser.Error as e:
+        logging.error("%s could not be parsed (%s: %s)" % (CONFIG_PATH, type(e).__name__, e))
+        return None, None
+    return configparser_file, hashlib.sha256(raw).hexdigest()
+
+
+def read_config_stable(configparser_file, stamp):
+    """Re-read until the content stops moving; (None, None) if it never settles.
+
+    generate_config.sh writes a temp file and mv-s it, which is atomic, so a reader sees
+    either the old file or the new one. A host that still regenerates with '>' truncation can
+    leave a half-written file for a moment, and acting on that would stop accounts whose
+    sections simply had not been written yet.
+    """
+    for _ in range(3):
+        time.sleep(CONFIG_SETTLE_WAIT)
+        next_parser, next_stamp = read_config()
+        if next_parser is None:
+            return None, None
+        if next_stamp == stamp:
+            return next_parser, next_stamp
+        configparser_file, stamp = next_parser, next_stamp
+    logging.error("%s is still being written after 3 re-reads, trying again next round" % CONFIG_PATH)
+    return None, None
+
+
+def reload_config(registry):
+    """Apply the config file if its content changed. A bad read never disturbs running accounts."""
+    configparser_file, stamp = read_config()
+    if configparser_file is None:
+        logging.error("config reload failed, keeping the accounts as they are")
+        return
+    if stamp == registry.applied_stamp:
+        return
+    configparser_file, stamp = read_config_stable(configparser_file, stamp)
+    if configparser_file is None:
+        return
+    summary = registry.apply(configparser_file)
+    if summary is None:
+        return
+    registry.applied_stamp = stamp
+    logging.info("config reload: %s" % summary)
+
+
+def config_reload_handler(reload_requested):
+    def handler(signum, frame):
+        if not CONFIG_AUTOUPDATE:
+            # Installed on purpose: SIGHUP's default action is to terminate the process, so
+            # without a handler 'docker kill --signal=HUP getmail' would kill a container that
+            # only meant to reload its config.
+            logging.warning("SIGHUP ignored: config autoupdate is off (set CONFIG_AUTOUPDATE=true to follow %s at runtime), restart the container to reread it" % CONFIG_PATH)
+            return
+        logging.info("SIGHUP: rereading %s" % CONFIG_PATH)
+        reload_requested.set()
+    return handler
+
+
 def start_getmail():
 
-  configparser_file = get_configparser_file()
+  configparser_file, stamp = read_config()
   if configparser_file is None:
     # No config, nothing to fetch and nothing to watch. Exit with a clear message instead of
-    # an AttributeError on None.sections() further down.
+    # an AttributeError on .sections() further down.
     logging.error("no usable settings.ini, exiting")
     sys.exit(1)
 
-  all_connections = {}
-  broken_accounts = {}   # config_name -> reason; those accounts were never started
+  if CONFIG_AUTOUPDATE:
+    logging.info("use config file: %s (rechecked every %s s, SIGHUP reloads immediately)" % (CONFIG_PATH, CONFIG_RELOAD_INTERVAL))
+  else:
+    logging.info("use config file: %s (config autoupdate is off - CONFIG_AUTOUPDATE=true rereads it at runtime)" % CONFIG_PATH)
 
-  for config_name in configparser_file.sections():
-        try:
-            # The config keys are read in Getmail.__init__, in THIS thread. A single account
-            # section missing imap_hostname or imap_password (or a bad clamd_max_chunk_size)
-            # used to raise here and take the whole process down - every other account went
-            # with it, and restart: always turned one typo into a crash loop.
-            getmail = Getmail(configparser_file, config_name)
-        except Exception as e:
-            broken_accounts[config_name] = "%s: account not started, unusable config section (%s: %s)" % (config_name, type(e).__name__, e)
-            logging.error(broken_accounts[config_name])
-            continue
-        all_connections[config_name] = getmail
-        getmail.daemon = True   # a thread wedged in a blocking read must never keep the process alive
-        getmail.start()
+  registry = AccountRegistry()
+  registry.apply(configparser_file)
+  registry.applied_stamp = stamp
 
-  if not all_connections:
+  if not registry.connections:
     logging.error("no account in settings.ini could be started, exiting")
     sys.exit(1)
 
-  watchdog = Watchdog(all_connections, broken_accounts)
+  watchdog = Watchdog(registry.connections, registry.broken_accounts)
   watchdog.daemon = True
   watchdog.start()
+
+  # SIGHUP reloads on demand ('docker kill --signal=HUP getmail'); the interval covers the
+  # usual case, where a cronjob regenerates the file and nobody sends a signal. With
+  # CONFIG_AUTOUPDATE off neither of them reloads: the file is read once, as it always was.
+  reload_requested = threading.Event()
+  signal.signal(signal.SIGHUP, config_reload_handler(reload_requested))
 
   try:
     exit_program = False
     while not exit_program:
       try:
-        signal.pause()
+        if CONFIG_AUTOUPDATE and CONFIG_RELOAD_INTERVAL > 0:
+          reload_requested.wait(CONFIG_RELOAD_INTERVAL)
+        else:
+          reload_requested.wait()
+        reload_requested.clear()
+        if not exit_program and CONFIG_AUTOUPDATE:
+          reload_config(registry)
       except KeyboardInterrupt:
         exit_program = True
       except Exception as e:
@@ -726,9 +921,9 @@ def start_getmail():
   finally:
     watchdog.stop()   # stop refreshing /tmp/heartbeat the moment we begin shutting down
     logging.info("START: shutdown all IMAP connections")
-    for config_name in all_connections:
-      all_connections[config_name].imap_idle_stop()
-    for config_name, getmail in all_connections.items():
+    for config_name, getmail in list(registry.connections.items()):
+      getmail.imap_idle_stop()
+    for config_name, getmail in list(registry.connections.items()):
       # Bounded join: without a timeout a thread stuck in a blocking socket read hangs here,
       # and Python would wait for that non-daemon thread again at interpreter exit - the
       # container would never exit on its own and only Docker's SIGKILL would end it.
@@ -736,21 +931,6 @@ def start_getmail():
       if getmail.is_alive():
         logging.error("%s: still running after %d s, abandoning it (daemon thread, dies with the process)" % (config_name, SHUTDOWN_TIMEOUT))
     logging.info("END: shutdown all IMAP connections")
-
-
-def get_configparser_file():
-
-  if os.path.isfile("./settings.ini"):
-    config_file_path = "./settings.ini"
-  else:
-    logging.error("settings.ini not found!")
-    return
-
-  logging.info("use config file: %s" % config_file_path)
-  configparser_file = configparser.ConfigParser(interpolation=None)
-  configparser_file.read([os.path.abspath(config_file_path)])
-
-  return configparser_file
 
 def exit_gracefully(signum, frame):
     logging.info("Caught signal %d" % signum)
