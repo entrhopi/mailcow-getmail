@@ -343,8 +343,9 @@ If the line says `no stamp`, the image was built with a plain `docker compose bu
 # Releases and the image
 
 [.github/workflows/release.yml](.github/workflows/release.yml) runs on every push to `main`. If the
-commit message contains one of the keywords `#major`, `#minor` or `#patch`, the workflow computes the
-next version from the highest tag in the repository, pushes that tag, and publishes the image:
+subject line of the commit contains one of the keywords `#major`, `#minor` or `#patch`, the workflow
+computes the next version from the highest tag in the repository, pushes that tag, and publishes the
+image:
 
 ```
 git commit -m 'Fall back to COPY + DELETE when the server lacks MOVE (#patch)'
@@ -353,9 +354,10 @@ git push
 ```
 
 A commit without a keyword is still built, but only as `:edge`, so there is always a current image
-without pretending it is a release. Write `[skip release]` in the message to hold a commit back from
-being tagged. If several keywords appear, `#major` wins over `#minor` over `#patch`; if the computed
-tag already exists the run fails rather than moving a published tag.
+without pretending it is a release. Write `[skip release]` anywhere in the message to hold a commit
+back from being tagged. Only the subject line is scanned, so the body may talk about the keywords in
+prose. If several keywords appear in the subject, `#major` wins over `#minor` over `#patch`; if the
+computed tag already exists the run fails rather than moving a published tag.
 
 To run a published image instead of building one, replace the `build:` block of the service with an
 `image:` line:

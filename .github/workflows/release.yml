@@ -1,6 +1,6 @@
 name: release
 
-# A commit on the default branch whose message contains #major, #minor or #patch becomes a
+# A commit on the default branch whose SUBJECT line contains #major, #minor or #patch becomes a
 # release: the workflow computes the next semver tag from the highest tag that exists, pushes
 # it, and builds Dockerfiles/Dockerfile with that version baked in as the build stamp the
 # script logs at startup. Any other commit on the default branch is still built, but only as
@@ -8,8 +8,9 @@ name: release
 #
 #   git commit -m 'Fall back to COPY + DELETE when the server lacks MOVE (#patch)'
 #
-# One keyword per commit is the rule; if several appear, #major wins over #minor over #patch.
-# Write [skip release] in a message to hold a commit back from being tagged.
+# One keyword per commit is the rule; if several appear in the subject, #major wins over #minor
+# over #patch. Only the subject line is read, so a body may mention the keywords in prose without
+# releasing anything. Write [skip release] anywhere in the message to hold a commit back.
 
 on:
   push:
@@ -39,13 +40,17 @@ jobs:
       - id: bump
         run: |
           msg="$(git log -1 --pretty=%B "$GITHUB_SHA")"
-          printf 'commit message:\n%s\n' "$msg"
+          # Only the SUBJECT line may carry the keyword. A body that merely talks about the
+          # keywords - "tags a commit carrying #major/#minor/#patch" - matched on its own, which
+          # is how v1.0.0 jumped to v2.0.0 on 2026-12-02.
+          subject="$(printf '%s\n' "$msg" | head -1)"
+          printf 'subject: %s\n' "$subject"
           keyword=""
           if printf '%s' "$msg" | grep -qF '[skip release]'; then
             echo "commit says [skip release], no tag"
-          elif printf '%s' "$msg" | grep -qE '(^|[^[:alnum:]_])#major([^[:alnum:]_]|$)'; then keyword=major
-          elif printf '%s' "$msg" | grep -qE '(^|[^[:alnum:]_])#minor([^[:alnum:]_]|$)'; then keyword=minor
-          elif printf '%s' "$msg" | grep -qE '(^|[^[:alnum:]_])#patch([^[:alnum:]_]|$)'; then keyword=patch
+          elif printf '%s' "$subject" | grep -qE '(^|[^[:alnum:]_])#major([^[:alnum:]_]|$)'; then keyword=major
+          elif printf '%s' "$subject" | grep -qE '(^|[^[:alnum:]_])#minor([^[:alnum:]_]|$)'; then keyword=minor
+          elif printf '%s' "$subject" | grep -qE '(^|[^[:alnum:]_])#patch([^[:alnum:]_]|$)'; then keyword=patch
           fi
           echo "keyword: ${keyword:-none}"
           if [ -z "$keyword" ]; then
