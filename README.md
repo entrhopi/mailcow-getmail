@@ -68,7 +68,19 @@ Reliability options (from the 2026 upstream updates):
 - A malformed `From:` header no longer blocks delivery: the SMTP/LMTP envelope sender is validated and falls back to `lmtp_recipient:` / `smtp_recipient:`; the visible `From:` header is left untouched. Before, Dovecot rejected such mail with `501 Invalid FROM` on every retry.
 - A server-side IDLE timeout (`BYE timeout`) or a lost connection reconnects immediately instead of counting as an error and delaying the restart by counter² minutes.
 
-With 'lmtp_recipient:' you specify the destination imap account in mailcow. 
+With `lmtp_recipient:` you specify the destination mailbox in mailcow. Set it in the account's own
+section, not in `[DEFAULT]`: a value in `[DEFAULT]` is inherited by every section, so one placeholder
+there sends all external accounts into a single mailbox - and if that mailbox does not exist, Dovecot
+refuses the mail and getmail retries it forever. A section with no recipient at all is refused at startup.
+
+Virus scanning is off by default (`clamd_active: False`). If you turn it on, set `clamd_hostname:` to
+the name of the ClamAV service in the network the container is in: **`clamd-mailcow`** inside the mailcow
+network (that is what `generate_config.sh` and `settings.ini.example` now write), or **`clamd`** if you
+uncommented the optional service in `docker-compose.yml`. While clamd is unreachable nothing is delivered
+and nothing is deleted, so a wrong hostname looks like a stopped import rather than a missing scanner.
+
+The config file holds one plaintext password per external account. Keep it `chmod 600` - it is
+bind-mounted into the container and it ends up in your backups.
 
 
 
@@ -116,6 +128,46 @@ In the mailcow setup the variable normally comes from `mailcow.conf` (mailcow ge
 it), so the fallback rarely applies there. Before the default existed, a missing variable produced
 "WARNING: The TZ variable is not set. Defaulting to a blank string." and the container logged with
 UTC timestamps while the rest of mailcow used local time.
+
+# Generating the config from mailcow's imapsync table
+
+If you already maintain the external accounts in the mailcow UI (Mail Setup -> Mailbox access -> External
+accounts, i.e. the `imapsync` table), `generate_config.sh` writes the whole config for you:
+
+```
+cd /opt/mailcow-getmail
+./generate_config.sh
+docker compose restart getmail        # or: cd /opt/mailcow-dockerized && docker compose up -d getmail-mailcow
+```
+
+It reads `/opt/mailcow-dockerized/mailcow.conf` for the mysql credentials and writes one section per job
+where `active = 0`, with `lmtp_recipient:` set to the mailcow mailbox of that job. The `[DEFAULT]` block it
+writes is laid out exactly like `conf/settings.ini.example` - same keys, same order, same comments - so a
+generated file and a hand-written one can be compared line by line. Two deliberate differences: the
+`lmtp_recipient:` line in `[DEFAULT]` stays commented out (every `[JOB_...]` section gets its own), and the
+`smtp_*` block (`piler`) is commented out because `send_protocol: lmtp` is what is active. The file is created
+`chmod 600`. Re-running the script overwrites `conf/settings.ini`, so edit the mailcow UI rather than the file.
+
+**Why `active = 0`.** mailcow runs the jobs it stores with `active = 1` itself, through its own imapsync
+runner. A job you want getmail to fetch has to stay switched off in the UI, otherwise both sides pull from
+the same source account.
+
+**Both mailcow layouts.** mailcow 2026-11 ("Moovember 2026") moved the server of a sync job out of the
+`imapsync` row into a new `imapsync_source` table (the job only keeps `source_id`), and drops the old
+columns once every job has been migrated. `generate_config.sh` asks the database which layout it is talking
+to and works with either. On an older install you will see `mailcow schema up to 2026-10` on stderr, on a
+current one `mailcow schema 2026-11 or newer`.
+
+**What is left out, and why.** The script prints the jobs it skips to stderr instead of writing a section
+that cannot work:
+
+* the source is switched off in mailcow, or the job was not migrated to a source yet;
+* the source authenticates with `XOAUTH2` or `CRAM-MD5` - the IMAP client used here logs in with a password
+  only, and an OAuth source has no password to copy;
+* the source connects with `TLS` (STARTTLS, usually port 143) or `PLAIN`: `getmail_imap2lmtp.py` speaks
+  implicit TLS (`imap_ssl: True`) or nothing, so the section is written with `imap_ssl: False` plus a
+  `# WARNING:` line saying the credentials and the mail travel unencrypted. Give the account an SSL port
+  (993) in mailcow rather than ignoring that warning.
 
 # Liveness and healthcheck
 

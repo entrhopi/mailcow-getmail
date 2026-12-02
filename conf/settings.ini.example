@@ -1,3 +1,5 @@
+# Copy this file to settings.ini and chmod 600 it: it holds the external account passwords in
+# plaintext, it is bind-mounted into the container and it ends up in your backups.
 [DEFAULT]
 #imap_hostname:     MUST_BE_DEFINED_INDIVIDUALLY
 #imap_username:     MUST_BE_DEFINED_INDIVIDUALLY
@@ -19,17 +21,26 @@ send_protocol:     lmtp
 # The recipient of the ACTIVE protocol is required and must be a real mailbox on the receiving
 # server: Dovecot refuses mail for a mailbox that does not exist, getmail then keeps the message
 # on the source server and retries it forever. A section without it is refused at startup now.
+# Set it per section, not in [DEFAULT]: a value here is inherited by every section, so a placeholder
+# like CHANGE-ME passes the startup check and then every external account is pushed into one
+# mailbox that does not exist.
 lmtp_hostname:     dovecot-mailcow
 lmtp_port:         24
 lmtp_debug:        False
-lmtp_recipient:    CHANGE-ME@YOUR-MAILCOW-MAILBOX-ADDRESS.EXAMPLE
+#lmtp_recipient:   bucket@example.org
 
-smtp_hostname:     piler
-smtp_port:         25
-smtp_debug:        False
-smtp_recipient:    CHANGE-ME@YOUR-MAILCOW-MAILBOX-ADDRESS.EXAMPLE
+# Only used when send_protocol is smtp, e.g. an archiving box like piler. Leave this commented out
+# while send_protocol is lmtp, and set smtp_recipient per section for the same reason as above.
+#smtp_hostname:    piler
+#smtp_port:        25
+#smtp_debug:       False
+#smtp_recipient:   archive@example.org
 
-clamd_hostname:    clamd
+# In the mailcow network the ClamAV service is clamd-mailcow; the optional standalone service in
+# docker-compose.yml is named clamd. A hostname that does not resolve looks like a dead scanner.
+# While clamd is unreachable mail is neither delivered nor deleted (it stays on the source
+# server and is retried), so turning this on makes delivery depend on ClamAV being healthy.
+clamd_hostname:    clamd-mailcow
 clamd_port:        3310
 clamd_active:      False
 clamd_max_chunk_size: 10MB
@@ -52,3 +63,4 @@ clamd_max_chunk_size: 10MB
 imap_hostname:     imap.gmail.com
 imap_username:     example-test@gmail.com
 imap_password:     xxxxx
+lmtp_recipient:    example-test@your-own-mailcow-domain.example

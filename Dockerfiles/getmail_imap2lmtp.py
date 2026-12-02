@@ -382,6 +382,11 @@ class Getmail(threading.Thread):
             s.settimeout(CLAMD_TIMEOUT)
             try:
                 s.connect((self.clamd_hostname, self.clamd_port))
+            except socket.gaierror as e:
+                # A name that does not resolve is a configuration mistake, not a dead scanner, and the
+                # two common hostnames differ: mailcow's service is clamd-mailcow, the optional
+                # standalone service in docker-compose.yml is clamd.
+                raise ClamdUnavailable("clamd %s:%s does not resolve (%s) - in the mailcow network the ClamAV service is clamd-mailcow, the optional standalone one in docker-compose.yml is clamd" % (self.clamd_hostname, self.clamd_port, e))
             except OSError as e:
                 raise ClamdUnavailable("clamd %s:%s not reachable (%s: %s)" % (self.clamd_hostname, self.clamd_port, type(e).__name__, e))
             try:
