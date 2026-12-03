@@ -54,6 +54,10 @@ BACKOFF_STEP         = int(os.environ.get('GETMAIL_BACKOFF_STEP',           '60'
 BACKOFF_MAX          = int(os.environ.get('GETMAIL_BACKOFF_MAX',           '900'))
 RECONNECT_DELAY      = float(os.environ.get('GETMAIL_RECONNECT_DELAY',       '2'))   # pause after a benign reconnect
 LOGIN_RETRY_AFTER    = int(os.environ.get('GETMAIL_LOGIN_RETRY_AFTER',     '900'))   # rejected credentials: retry slowly
+# Ceiling on the per-account set of UIDs a 5xx rejected for good. The set only has to live
+# as long as the process, but an unbounded mailbox of permanently undeliverable mail would
+# grow it without limit; oldest entries are dropped and simply get one more attempt.
+REJECTED_UIDS_MAX    = int(os.environ.get('GETMAIL_REJECTED_UIDS_MAX',     '1000'))
 # How long idle_check() waits for an IDLE notification before returning empty. It used to be
 # 1 s, so every account thread woke up once a second forever - one syscall per second per
 # account - mostly to notice the shutdown flag. idle_check() returns as soon as the server
@@ -115,6 +119,63 @@ class DownstreamUnavailable(Exception):
     pass
 
 
+def classify_delivery_error(e):
+    """Return (is_permanent, detail) for an smtplib failure on the LMTP or SMTP hand-over.
+
+    A 5xx is a verdict, not a hiccup: 'User unknown in virtual mailbox table', a message
+    over the recipient's quota (5.2.2) or a rspamd reject will not start working on the
+    eleventh try. A 4xx - an milter tempfail, Dovecot answering 452 because the mailbox is
+    temporarily over quota - and any connection or timeout failure ARE worth retrying.
+    Without this split every failure collapsed into 'return False', so a permanently
+    rejected message was retried forever and its account never stopped backing off (c-mtf9).
+    """
+    code = None
+    if isinstance(e, smtplib.SMTPRecipientsRefused):
+        # {addr: (code, message)} - one reply per recipient; we deliver to exactly one.
+        replies = list(e.recipients.values()) if getattr(e, 'recipients', None) else []
+        code = replies[0][0] if replies and replies[0] else None
+        detail = "; ".join("%s %s" % (c, m.decode() if isinstance(m, bytes) else m)
+                          for c, m in replies if c) or str(e)
+    elif isinstance(e, smtplib.SMTPHeloError):
+        # subclass of SMTPResponseException, but its code is the HELO reply, not a verdict
+        # about this message - never treat it as permanent
+        return False, "%s: %s" % (type(e).__name__, e)
+    elif isinstance(e, smtplib.SMTPResponseException):
+        # rejected MAIL FROM / DATA, or a milter answering with a reply code
+        code = e.smtp_code
+        detail = e.smtp_error.decode() if isinstance(e.smtp_error, bytes) else str(e.smtp_error)
+    elif isinstance(e, smtplib.SMTPException):
+        # SMTPServerDisconnected / SMTPHeloError / SMTPDataError without a code
+        return False, "%s: %s" % (type(e).__name__, e)
+    else:
+        return False, "%s: %s" % (type(e).__name__, e)
+    return (code is not None and 500 <= code < 600), "%s (%s)" % (type(e).__name__, detail)
+
+
+class DeliveryResult(object):
+    """Outcome of one hand-over: 'ok', 'permanent' (never retry) or 'transient' (retry).
+
+    Replaces the boolean the delivery methods used to return. A boolean cannot tell a 550
+    from a 451, and check_mail() has to know the difference: a transient failure must retry
+    the round, a permanent one must be remembered and left alone (see rejected_uids).
+    """
+    __slots__ = ('status', 'detail')
+
+    def __init__(self, status, detail=None):
+        self.status = status
+        self.detail = detail
+
+    @property
+    def ok(self):
+        return self.status == 'ok'
+
+    def __bool__(self):
+        return self.status == 'ok'
+
+    def __repr__(self):
+        return "DeliveryResult(%r, %r)" % (self.status, self.detail)
+
+
 def sanitize_envelope_from(email_message, fallback):
     """Return a syntactically valid envelope sender (MAIL FROM).
 
@@ -149,7 +210,11 @@ class Getmail(threading.Thread):
         self.last_activity = time.monotonic()   # read by Watchdog, written by mark_activity()
         self.in_backoff = False                 # waiting to retry is not the same as being stuck
         self.login_rejected = False             # set when the server refused our credentials
-        self.undelivered_count = 0              # messages a fetch round could not hand over
+        # UIDs a 5xx rejected for good. search() asks for ALL, so a message we must not
+        # deliver again would otherwise be re-fetched, re-attempted and re-logged every
+        # round; it is skipped here instead. Cleared when the section is reloaded (a new
+        # Getmail object), because the operator may well have fixed the cause by then.
+        self.rejected_uids = set()
 
         self.imap_hostname        = configparser_file.get(       config_name, 'imap_hostname')
         self.imap_port            = configparser_file.getint(    config_name, 'imap_port')
@@ -458,7 +523,6 @@ class Getmail(threading.Thread):
         return virus_found, result
 
     def imap_fetch_mail(self):
-        self.undelivered_count = 0
         #check if connection is still active
         try:
             self.imap.noop()
@@ -475,9 +539,14 @@ class Getmail(threading.Thread):
         #for uid, message_data in self.imap.fetch(messages, 'RFC822').items():
         #  email_message = email.message_from_bytes(message_data[b'RFC822'])
 
+        transient_failures = 0
         for uid, message_data in self.imap.fetch(messages, parts).items():
           self.mark_activity()
           delivered = False
+          if uid in self.rejected_uids:
+            # Already answered permanently by the receiving side. Logged once when it
+            # happened; say nothing here or one rejected message becomes a log loop.
+            continue
           email_message = email.message_from_bytes(message_data[bytes(parts, "utf-8")])
           #logging.info("%s,%s,%s" % (uid, email_message.get('From'), email_message.get('Subject')) )
 
@@ -496,20 +565,39 @@ class Getmail(threading.Thread):
             self.imap_delete_mail(uid)
             delivered = True
           else:
-            if self.deliver_mail(email_message):
+            result = self.deliver_mail(email_message)
+            if result.ok:
               if self.imap_move_enable:
                 self.imap_move_mail(uid)
               else:
                 self.imap_delete_mail(uid)
               delivered = True
-          if not delivered:
-            self.undelivered_count += 1
+            elif result.status == 'permanent':
+              # Decided 2026-12-03: leave the message where it is and log the issue. Not
+              # moved to imap_move_folder, not deleted - the operator fixes the cause at
+              # the source (unknown mailbox, full mailbox, blocked sender) and the message
+              # is picked up after a config reload or container restart.
+              self.rejected_uids.add(uid)
+              if len(self.rejected_uids) > REJECTED_UIDS_MAX:
+                self.rejected_uids.discard(min(self.rejected_uids))
+              logging.error("%s,%s,%s |%s delivery permanently rejected, message left on "
+                            "the source server and not retried: %s" %
+                            (uid, email_message.get('From'), email_message.get('Subject'),
+                             self.send_protocol.upper(), result.detail))
+              delivered = True
+            else:
+              # Transient: the message stays on the source and the round is retried, so log
+              # the reason once per round - a relay that is down must be diagnosable.
+              logging.warning("%s,%s,%s |%s delivery failed, will retry: %s" %
+                              (uid, email_message.get('From'), email_message.get('Subject'),
+                               self.send_protocol.upper(), result.detail))
+              transient_failures += 1
 
-        if self.undelivered_count:
-            # Every message of this round is still on the source server, so this is safe to
-            # retry - but say so loudly instead of returning False and idling on.
+        if transient_failures:
+            # The failed messages are still on the source server, so retrying the round is
+            # safe - but say so loudly instead of returning False and idling on.
             raise DownstreamUnavailable("%d message(s) could not be delivered to %s" %
-                                        (self.undelivered_count, self.send_protocol))
+                                        (transient_failures, self.send_protocol))
 
     def imap_delete_mail(self, uid):
         self.imap.delete_messages([uid])
@@ -530,31 +618,24 @@ class Getmail(threading.Thread):
         logging.info('IMAP move: move email to imap_move_folder (%s)' % (self.imap_move_folder) )
 
     def deliver_mail(self, email_message):
-        result = False
         # select deliver protocol
         if self.send_protocol == "lmtp":
-          result = self.lmtp_deliver_mail(email_message)
+          return self.lmtp_deliver_mail(email_message)
         elif self.send_protocol == "smtp":
-          result = self.smtp_deliver_mail(email_message)
-        else:
-          logging.error("Email deliver (Exception - send_message; no protocol selected)")
-        return result
+          return self.smtp_deliver_mail(email_message)
+        logging.error("Email deliver (Exception - send_message; no protocol selected)")
+        return DeliveryResult('transient', 'no send_protocol selected')
 
     def lmtp_deliver_mail(self, email_message):
         logging.info("LMTP deliver: start -- LMTP host: %s:%s" % (self.lmtp_hostname, self.lmtp_port))
         try:
           try:
             lmtp = smtplib.LMTP(self.lmtp_hostname, self.lmtp_port, timeout=DELIVERY_TIMEOUT)
-          except ConnectionRefusedError as e:
-            logging.error("LMTP deliver (ConnectionRefusedError): %s" % (e))
-            return False
-          except socket.gaierror as e:
-            logging.error("LMTP deliver (LMTP-Server is not reachable): %s" % (e))
-            return False
-          except OSError as e:
-            # socket.timeout is an OSError since 3.10: Dovecot accepted us but stayed silent
+          except (ConnectionRefusedError, socket.gaierror, OSError) as e:
+            # socket.timeout is an OSError since 3.10: Dovecot accepted us but stayed silent.
+            # None of these is a verdict about the message, so all of them are retryable.
             logging.error("LMTP deliver (%s): %s" % (type(e).__name__, e))
-            return False
+            return DeliveryResult('transient', "%s: %s" % (type(e).__name__, e))
 
           if self.lmtp_debug:
             lmtp.set_debuglevel(1)
@@ -567,9 +648,12 @@ class Getmail(threading.Thread):
           try:
             lmtp.send_message(email_message, from_addr=envelope_from, to_addrs=self.lmtp_recipient)
           except Exception as e:
-            logging.error("LMTP deliver (Exception - send_message): %s" % (e))
-            traceback.print_exc()
-            return False
+            permanent, detail = classify_delivery_error(e)
+            logging.error("LMTP deliver (%s): %s" % (
+                'permanently rejected' if permanent else 'send_message', detail))
+            if not permanent:
+                traceback.print_exc()
+            return DeliveryResult('permanent' if permanent else 'transient', detail)
           finally:
             try:
                 lmtp.quit()
@@ -585,38 +669,79 @@ class Getmail(threading.Thread):
             logging.error("LMTP deliver (Exception - decode error): %s" % (e))
             #logging.info(u'LMTP deliver: new eMail ----> LMTP recipient: %s' % (self.lmtp_recipient))
             logging.info(u'LMTP deliver: new eMail')
-          return True
+          return DeliveryResult('ok')
 
         except Exception as e:
           logging.error("LMTP deliver (Exception): %s" % (e))
           logging.error(traceback.format_exc())
-          return False
+          return DeliveryResult('transient', "%s: %s" % (type(e).__name__, e))
+
+    def smtp_connect(self):
+        """Open and greet the SMTP relay. Returns (smtp, tls_ok) or (None, False)."""
+        smtp = smtplib.SMTP(self.smtp_hostname, self.smtp_port, timeout=DELIVERY_TIMEOUT)
+        if self.smtp_debug:
+            smtp.set_debuglevel(1)
+        smtp.ehlo()
+        # Opportunistic STARTTLS. It used to be unconditional, which broke every delivery
+        # against a relay that does not advertise it (smtplib raises SMTPException) and
+        # against one that advertises it but cannot complete the handshake.
+        # No certificate verification on purpose: this is an internal hop on the mailcow
+        # network and mailcow's internal certificate is self-signed, so verifying it would
+        # fail on every renewal. Encrypting the hop and trusting the cert are separate
+        # questions; only the first is answered here.
+        tls_ok = False
+        if smtp.has_extn('starttls'):
+            try:
+                smtp.starttls()
+                smtp.ehlo()
+                tls_ok = True
+            except smtplib.SMTPException as e:
+                # The relay refused the STARTTLS command itself (502 etc.). The connection
+                # is still perfectly usable in plaintext, so keep it and say nothing loud:
+                # this is mailcow's own posture for a client inside mynetworks.
+                logging.info("SMTP deliver: relay refused STARTTLS (%s), continuing without TLS" % (e))
+            except (ssl.SSLError, OSError) as e:
+                # A broken handshake (ssl.SSLError is an OSError: WRONG_VERSION_NUMBER,
+                # alerts, connection dropped mid-handshake). The socket may be half-wrapped
+                # or gone, so the caller reconnects rather than talking plaintext into it.
+                logging.warning("SMTP deliver: STARTTLS failed (%s), reconnecting in "
+                                "plaintext for this internal hop" % (e))
+                try:
+                    smtp.close()
+                except Exception:
+                    pass
+                return None, False
+        return smtp, tls_ok
 
     def smtp_deliver_mail(self, email_message):
         logging.info( "SMTP deliver: start -- SMTP host: %s:%s" % (self.smtp_hostname, self.smtp_port))
         try:
 
           try:
-            smtp = smtplib.SMTP(self.smtp_hostname, self.smtp_port, timeout=DELIVERY_TIMEOUT)
-          except ConnectionRefusedError as e:
-            logging.error("SMTP deliver (ConnectionRefusedError): %s" % (e))
-            return False
-          except socket.gaierror as e:
-            logging.error("SMTP deliver (SMTP-Server is not reachable): %s" % (e))
-            return False
-          except OSError as e:
-            logging.error("SMTP deliver (%s): %s" % (type(e).__name__, e))
-            return False
+            # A failed STARTTLS can leave the socket unusable, so retry once with a fresh
+            # plaintext connection; only if that second attempt also fails do we give up.
+            for attempt in (1, 2):
+                smtp, tls_ok = self.smtp_connect()
+                if smtp is not None:
+                    break
+                logging.info("SMTP deliver: reconnecting after the failed TLS attempt")
+            if smtp is None:
+                return DeliveryResult('transient', 'STARTTLS failed twice, no usable connection')
 
-          if self.smtp_debug:
-            smtp.set_debuglevel(1)
+          except (ConnectionRefusedError, socket.gaierror, OSError) as e:
+            logging.error("SMTP deliver (%s): %s" % (type(e).__name__, e))
+            return DeliveryResult('transient', "%s: %s" % (type(e).__name__, e))
+          except smtplib.SMTPException as e:
+            # EHLO rejected, or the second connect failed too
+            logging.error("SMTP deliver (%s): %s" % (type(e).__name__, e))
+            return DeliveryResult('transient', "%s: %s" % (type(e).__name__, e))
+
+          if not tls_ok:
+            logging.warning("SMTP deliver: delivering to %s:%s without TLS" %
+                            (self.smtp_hostname, self.smtp_port))
 
           email_message['X-getmail-retrieved-from-mailbox-user'] = self.imap_username
           email_message['X-getmail-retrieved-from-mailbox-folder'] = self.imap_sync_folder
-
-          smtp.ehlo()
-          smtp.starttls()
-          smtp.ehlo()
 
           envelope_from = sanitize_envelope_from(email_message, self.smtp_recipient)
 
@@ -624,9 +749,12 @@ class Getmail(threading.Thread):
             #https://docs.python.org/3/library/smtplib.html#smtplib.SMTP.send_message
             smtp.send_message(email_message, from_addr=envelope_from, to_addrs=self.smtp_recipient)
           except Exception as e:
-            logging.error("SMTP deliver (Exception - send_message): %s" % (e))
-            traceback.print_exc()
-            return False
+            permanent, detail = classify_delivery_error(e)
+            logging.error("SMTP deliver (%s): %s" % (
+                'permanently rejected' if permanent else 'send_message', detail))
+            if not permanent:
+                traceback.print_exc()
+            return DeliveryResult('permanent' if permanent else 'transient', detail)
           finally:
             try:
                 smtp.quit()
@@ -643,12 +771,12 @@ class Getmail(threading.Thread):
             #logging.info(u'SMTP deliver: new eMail ----> SMTP recipient: %s' % (self.smtp_recipient))
             logging.info(u'SMTP deliver: new eMail')
 
-          return True
+          return DeliveryResult('ok')
 
         except Exception as e:
           logging.error("SMTP deliver (Exception): %s" % (e))
           logging.error(traceback.format_exc())
-          return False
+          return DeliveryResult('transient', "%s: %s" % (type(e).__name__, e))
 
 ########################################################################################################################
 ########################################################################################################################

@@ -279,6 +279,7 @@ nothing used to stop an account thread forever, with the container still reporti
 | `GETMAIL_CLAMD_RETRY_AFTER=60` | seconds to wait before refetching when clamd is unreachable |
 | `GETMAIL_BACKOFF_STEP=60` / `GETMAIL_BACKOFF_MAX=900` | retry backoff grows `step * n^2` but is capped, with jitter so accounts do not retry in lockstep |
 | `GETMAIL_LOGIN_RETRY_AFTER=900` | fixed slow retry while the server rejects the credentials |
+| `GETMAIL_REJECTED_UIDS_MAX=1000` | how many UIDs per account are remembered as permanently rejected (5xx) so they are not fetched and re-attempted every round; oldest entries are dropped and simply get one more attempt |
 | `GETMAIL_RECONNECT_DELAY=2` | pause after a benign IDLE reconnect, so a server that keeps dropping us is not a hot loop |
 | `GETMAIL_IDLE_CHECK_TIMEOUT=30` | seconds one `idle_check()` waits before returning empty; also `imap_idle_check_interval` per account in settings.ini |
 
@@ -290,9 +291,14 @@ Three behaviour rules, all of them "fail closed but loudly":
 - **If clamd is unreachable, mail is neither delivered nor deleted.** It stays on the source server and is
   retried. The old code returned silently from the middle of the fetch loop, so with clamd down nothing at
   all was delivered and nothing visible happened.
-- **If Dovecot refuses a message, the round reports it** (`N message(s) could not be delivered to lmtp`)
-  and the account backs off instead of idling on as if all were well. Nothing is deleted until it is
-  delivered, so a retry is always safe.
+- **A refused message is told apart from an unreachable relay.** A `5xx` reply (`User unknown in virtual
+  mailbox table`, over quota `5.2.2`, a rspamd reject) is a verdict: the message is left on the source
+  server, logged once as `delivery permanently rejected, message left on the source server and not
+  retried: <detail>`, and its UID is remembered so later rounds skip it. A `4xx` or any connection failure
+  is a hiccup: it is logged as `delivery failed, will retry: <detail>`, the round reports
+  `N message(s) could not be delivered to <protocol>` and the account backs off. Nothing is deleted until
+  it is delivered, so a retry is always safe. Fix the cause at the source, then a config reload or a
+  container restart forgets the remembered UIDs and the message is picked up again.
 
 Note that a socket timeout cannot interrupt a DNS lookup (`getaddrinfo` is blocking): a wrong
 `lmtp_hostname` still blocks until the resolver gives up. The watchdog catches that as "no progress".
