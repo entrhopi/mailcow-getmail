@@ -23,7 +23,9 @@ services:
         options:
           max-size: "10m"
           max-file: "3"
-      # the script's watchdog keeps /tmp/heartbeat fresh only while every account thread progresses
+      # the script's watchdog keeps /tmp/heartbeat fresh only while every account thread that
+      # started is alive and progressing; a broken settings.ini section is logged by name but
+      # does not make the container unhealthy (a restart cannot fix a typo)
       healthcheck:
         test: ["CMD-SHELL", "find /tmp/heartbeat -mmin -2 | grep -q ."]
         interval: 30s

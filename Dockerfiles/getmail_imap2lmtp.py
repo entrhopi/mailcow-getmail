@@ -28,6 +28,10 @@ from email.utils import parseaddr
 # timeout by default) turns the container UNHEALTHY instead of leaving it silently "Up".
 # Every value below is overridable per deployment without touching the code.
 HEARTBEAT_PATH     = os.environ.get('GETMAIL_HEARTBEAT_PATH',     '/tmp/heartbeat')
+# One small status file per account in here, for the operator only: the healthcheck never
+# reads it. With several accounts it is the difference between "something is wrong" and
+# "JOB_GMX has made no progress for 400 s". Set it to '' to switch the files off.
+HEARTBEAT_DIR      = os.environ.get('GETMAIL_HEARTBEAT_DIR',      '/tmp/heartbeat.d')
 WATCHDOG_INTERVAL  = int(os.environ.get('GETMAIL_WATCHDOG_INTERVAL',  '30'))  # seconds between checks
 THREAD_STALE_AFTER = int(os.environ.get('GETMAIL_THREAD_STALE_AFTER', '300')) # seconds without progress -> stuck
 EXIT_ON_UNHEALTHY  = int(os.environ.get('GETMAIL_EXIT_ON_UNHEALTHY',  '0'))   # seconds unhealthy before asking for a restart (0 = never)
@@ -704,8 +708,9 @@ class Getmail(threading.Thread):
 
 class Watchdog(threading.Thread):
     # Liveness reporter only: it never touches an IMAP connection. It refreshes
-    # HEARTBEAT_PATH while every Getmail thread looks healthy, and stays quiet
-    # about the file otherwise so the container healthcheck can see the problem.
+    # HEARTBEAT_PATH while every Getmail thread that started looks healthy, and stays quiet
+    # about the file otherwise so the container healthcheck can see the problem. A section
+    # that never started is reported by name but does not gate the file - see check().
 
     def __init__(self, connections, broken_accounts=None):
         threading.Thread.__init__(self)
@@ -716,10 +721,12 @@ class Watchdog(threading.Thread):
         self.exit_watchdog_loop = False
         self.unhealthy_for = 0
         self.problems_reported = False
+        self.config_shouts = 0
 
     def run(self):
         while not self.exit_watchdog_loop:
-            problems, restartable = self.check()
+            problems, restartable, config_problems = self.check()
+            self.write_account_status()
 
             if problems:
                 self.unhealthy_for += WATCHDOG_INTERVAL
@@ -741,30 +748,57 @@ class Watchdog(threading.Thread):
                 self.problems_reported = False
                 self.write_heartbeat()
 
+            if config_problems:
+                # Named once, then every 5 minutes. These need someone to edit settings.ini:
+                # they never gate the heartbeat and never ask for a restart.
+                self.config_shouts += 1
+                if self.config_shouts == 1 or self.config_shouts % 10 == 0:
+                    logging.error("%d section(s) in settings.ini not started (the rest keeps "
+                                  "running, so the container stays healthy - fix the file): %s" %
+                                  (len(config_problems), "; ".join(config_problems)))
+            else:
+                self.config_shouts = 0
+
             self.event.wait(WATCHDOG_INTERVAL)
 
+    def account_problem(self, getmail, now):
+        """None when this account looks alive, else the one-line reason it does not.
+        Shared by check() and write_account_status() so the log and the status files cannot
+        drift apart."""
+        if not getmail.is_alive():
+            return "thread is dead"
+        if getmail.in_backoff:
+            return None     # deliberately waiting before a retry, not stuck
+        stalled = now - getmail.last_activity
+        if stalled > THREAD_STALE_AFTER:
+            return "no progress for %d s (stuck connection?)" % stalled
+        return None
+
     def check(self):
-        # Returns (problems, restartable). "problems" is everything wrong, and any of it makes
-        # the container unhealthy. "restartable" is the subset a restart could plausibly fix:
-        # a bad config section never is, so restarting on that would only crash-loop.
+        # Returns (problems, restartable, config_problems).
+        #
+        # "problems" is what is wrong with the accounts that DID start - a dead thread, a wedged
+        # one, or nothing running at all. That is what gates HEARTBEAT_PATH, and "restartable"
+        # is the subset a restart could plausibly fix.
+        #
+        # "config_problems" is the sections that never started. They are logged by name but must
+        # not gate the heartbeat: one typo'd section out of five would mark a container that is
+        # delivering for the other four unhealthy, and no restart can fix a typo - feeding that
+        # to GETMAIL_EXIT_ON_UNHEALTHY would only crash-loop on the same mistake.
         now = time.monotonic()
-        problems = list(self.broken_accounts.values())
+        problems = []
         restartable = False
         # list(): a config reload adds and removes entries from this dict concurrently.
         for config_name, getmail in list(self.connections.items()):
-            if not getmail.is_alive():
-                problems.append("%s: thread is dead" % config_name)
-                restartable = True
-            elif getmail.in_backoff:
-                continue    # deliberately waiting before a retry, not stuck
-            elif now - getmail.last_activity > THREAD_STALE_AFTER:
-                problems.append("%s: no progress for %d s (stuck connection?)" % (config_name, now - getmail.last_activity))
+            problem = self.account_problem(getmail, now)
+            if problem:
+                problems.append("%s: %s" % (config_name, problem))
                 restartable = True
         if not self.connections:
             # Nothing running is not "healthy": the heartbeat would keep being refreshed and
             # the container would look fine while delivering nothing.
             problems.append("no account thread is running (settings.ini has no usable section?)")
-        return problems, restartable
+        return problems, restartable, list(self.broken_accounts.values())
 
     def write_heartbeat(self):
         try:
@@ -772,6 +806,45 @@ class Watchdog(threading.Thread):
                 heartbeat_file.write(datetime.datetime.now().isoformat(timespec='seconds') + "\n")
         except OSError as e:
             logging.error("heartbeat %s: %s" % (HEARTBEAT_PATH, e))
+
+    def status_filename(self, config_name):
+        # Section names come from settings.ini, so treat them as untrusted for the filesystem:
+        # one flat file per section, whatever the section is called. '.' and '..' would point at
+        # a directory instead of a section, so they get prefixed rather than used.
+        safe = re.sub(r'[^A-Za-z0-9._-]', '_', config_name)
+        return os.path.join(HEARTBEAT_DIR, safe if safe not in ('.', '..') else '_' + safe)
+
+    def write_account_status(self):
+        """One small file per account under HEARTBEAT_DIR, refreshed every pass, so
+        'ls -l /tmp/heartbeat.d' shows WHICH account went quiet instead of only that
+        something did. Diagnostics for the operator; the healthcheck does not read this."""
+        if not HEARTBEAT_DIR:
+            return
+        now = time.monotonic()
+        stamp = datetime.datetime.now().isoformat(timespec='seconds')
+        try:
+            if not os.path.isdir(HEARTBEAT_DIR):
+                os.makedirs(HEARTBEAT_DIR)
+            wanted = {}
+            # list(): a config reload adds and removes entries from these dicts concurrently.
+            for config_name, getmail in list(self.connections.items()):
+                problem = self.account_problem(getmail, now)
+                wanted[self.status_filename(config_name)] = stamp + " " + (
+                    problem if problem else "ok, %d s since progress" % int(now - getmail.last_activity))
+            for config_name, reason in list(self.broken_accounts.items()):
+                wanted[self.status_filename(config_name)] = stamp + " " + reason
+            written = set()
+            for path, line in wanted.items():
+                with open(path, 'w') as status_file:
+                    status_file.write(line + "\n")
+                written.add(path)
+            # an account that left settings.ini must not keep a fresh-looking file behind
+            for leftover in os.listdir(HEARTBEAT_DIR):
+                path = os.path.join(HEARTBEAT_DIR, leftover)
+                if path not in written and os.path.isfile(path):
+                    os.remove(path)
+        except OSError as e:
+            logging.error("heartbeat dir %s: %s" % (HEARTBEAT_DIR, e))
 
     def stop(self):
         self.exit_watchdog_loop = True

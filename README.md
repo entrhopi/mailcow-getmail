@@ -157,21 +157,24 @@ follows `settings.ini`, which is what makes a cron around `generate_config.sh` u
 
 ## Liveness and healthcheck
 
-A watchdog thread rewrites `/tmp/heartbeat` every 30 seconds, **only while every account thread is alive and
-has made progress in the last 300 seconds**. The `healthcheck` in both compose files only looks at the age of
-that file:
+A watchdog thread rewrites `/tmp/heartbeat` every 30 seconds, **only while every account thread that started
+is alive and has made progress in the last 300 seconds**. The `healthcheck` in both compose files only looks at
+the age of that file:
 
 ```
 test: ["CMD-SHELL", "find /tmp/heartbeat -mmin -2 | grep -q ."]
 ```
 
-So a thread that died (a server without IDLE, a config error) or is wedged in a socket read makes the
-container `unhealthy` instead of silently "Up" — which `restart: always` cannot detect on its own. Status:
-`docker inspect --format '{{.State.Health.Status}}' <container>`.
+So a thread that died (a server without IDLE) or is wedged in a socket read makes the container `unhealthy`
+instead of silently "Up" — which `restart: always` cannot detect on its own. A `settings.ini` section that failed
+to start is **logged by name but does not make the container unhealthy**: the other accounts keep delivering, and
+no restart fixes a typo. Status: `docker inspect --format '{{.State.Health.Status}}' <container>`. Which account
+is at fault: `docker exec <container> ls -l /tmp/heartbeat.d` — one file per account, mtime plus what it thinks.
 
 | tunable | default |
 |---|---|
 | `GETMAIL_HEARTBEAT_PATH` | `/tmp/heartbeat` — the file the healthcheck looks at |
+| `GETMAIL_HEARTBEAT_DIR` | `/tmp/heartbeat.d` — one status file per account, so `ls -l` names the one that went quiet. Diagnostics only: the healthcheck never reads this directory. `''` turns the files off |
 | `GETMAIL_WATCHDOG_INTERVAL` | `30` seconds between watchdog passes |
 | `GETMAIL_THREAD_STALE_AFTER` | `300` seconds without progress before an account counts as stuck |
 | `GETMAIL_EXIT_ON_UNHEALTHY` | `0` = never; otherwise **seconds** unhealthy before the process sends itself SIGTERM — Docker never restarts an unhealthy container on its own. Seconds, not a switch (`true` is not accepted), counted in `GETMAIL_WATCHDOG_INTERVAL` steps, so `1`/`30`/`45` all mean “restart at the first unhealthy pass”. Both compose files set `60`. Only a dead or wedged thread triggers it, never a bad config section |
