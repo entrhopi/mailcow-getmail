@@ -23,9 +23,9 @@ RUN apk add --update --no-cache python3 py3-pip py3-virtualenv tzdata \
 
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
-# Pinned: the script relies on imapclient's SocketTimeout (>= 2.1) and on humanfriendly's
-# parse_size; an unpinned install lets a future release break the container at build time.
-RUN pip install imapclient==4.3.0 humanfriendly==10.0
+# Pinned: the script relies on imapclient's SocketTimeout (>= 2.1); an unpinned install lets a
+# future release break the container at build time.
+RUN pip install imapclient==4.3.0
 
 # Still root here, so the stamp file can be created in /app before USER appuser, and it is
 # world-readable straight away (the script reads it as appuser).

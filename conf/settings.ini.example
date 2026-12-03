@@ -42,15 +42,6 @@ lmtp_debug:        False
 #smtp_debug:       False
 #smtp_recipient:   archive@example.org
 
-# In the mailcow network the ClamAV service is clamd-mailcow; the optional standalone service in
-# docker-compose.yml is named clamd. A hostname that does not resolve looks like a dead scanner.
-# While clamd is unreachable mail is neither delivered nor deleted (it stays on the source
-# server and is retried), so turning this on makes delivery depend on ClamAV being healthy.
-clamd_hostname:    clamd-mailcow
-clamd_port:        3310
-clamd_active:      False
-clamd_max_chunk_size: 10MB
-
 #[example_insecure_test1_gmx.de]
 #imap_hostname:     imap.gmx.net
 #imap_port:         143

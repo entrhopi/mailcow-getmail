@@ -12,8 +12,6 @@ services:
         # the whole conf directory, so generate_config.sh can replace settings.ini with an mv
         - /opt/mailcow-getmail/conf:/app/conf:rw
       depends_on:
-        clamd-mailcow:
-          condition: service_healthy
         dovecot-mailcow:
           condition: service_started
         # only needed for send_protocol: smtp (SEND_PROTOCOL=smtp ./generate_config.sh), but

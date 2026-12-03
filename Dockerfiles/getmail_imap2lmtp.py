@@ -13,13 +13,11 @@ import signal
 import logging
 import sys
 import socket
-import struct
 import random
 import hashlib
 
 import imapclient
 import configparser
-import humanfriendly
 from email.utils import parseaddr
 
 # --- liveness / heartbeat -----------------------------------------------------------
@@ -41,8 +39,6 @@ SHUTDOWN_TIMEOUT   = int(os.environ.get('GETMAIL_SHUTDOWN_TIMEOUT',   '35'))  # 
 # looking healthy, so every connection gets explicit connect/read timeouts.
 IMAP_CONNECT_TIMEOUT = float(os.environ.get('GETMAIL_IMAP_CONNECT_TIMEOUT', '15'))
 IMAP_READ_TIMEOUT    = float(os.environ.get('GETMAIL_IMAP_READ_TIMEOUT',    '120'))
-CLAMD_TIMEOUT        = float(os.environ.get('GETMAIL_CLAMD_TIMEOUT',         '30'))
-CLAMD_RETRY_AFTER    = int(os.environ.get('GETMAIL_CLAMD_RETRY_AFTER',       '60'))   # scanner down: pause before refetching
 # smtplib's default timeout is None as well, so a Dovecot that accepts the connection and
 # says nothing stops the whole fetch round indefinitely. Note this cannot interrupt a DNS
 # lookup (getaddrinfo is not covered by a socket timeout) - the watchdog catches that one.
@@ -95,16 +91,6 @@ CONFIG_PATH            = os.environ.get('GETMAIL_CONFIG_FILE', '/app/conf/settin
 
 class ImapReconnect(Exception):
     """Benign signal: reconnect the IMAP IDLE session immediately, without backoff."""
-    pass
-
-
-class ClamdUnavailable(Exception):
-    """The virus scanner cannot be reached or answered nonsense.
-
-    Raised instead of the old silent 'return False': the message must be neither delivered
-    (it is unscanned) nor deleted (it would be lost), so it stays on the server and run()
-    backs off before trying the whole fetch round again.
-    """
     pass
 
 
@@ -263,11 +249,6 @@ class Getmail(threading.Thread):
         if "@" not in self.delivery_recipient:
             raise ValueError("%s_recipient %r does not look like a mailbox address" % (self.send_protocol, self.delivery_recipient))
 
-        self.clamd_active         = configparser_file.getboolean(config_name, 'clamd_active', fallback=False)
-        self.clamd_hostname       = configparser_file.get(       config_name, 'clamd_hostname', fallback="clamd")
-        self.clamd_port           = configparser_file.getint(    config_name, 'clamd_port', fallback=3310)
-        self.clamd_max_chunk_size = humanfriendly.parse_size(configparser_file.get(config_name, 'clamd_max_chunk_size', fallback="10MB"), binary=True) # MUST be < StreamMaxLength in /etc/clamav/clamd.conf
-
     def run(self):
         while not self.exit_imap_idle_loop:
           try:
@@ -278,15 +259,6 @@ class Getmail(threading.Thread):
             # Routine server-side IDLE timeout etc. -> reconnect right away, no penalty.
             logging.info("%s" % (e))
             self.event.wait(RECONNECT_DELAY)   # without this a server that keeps dropping us is a hot loop
-            continue
-          except ClamdUnavailable as e:
-            # Not the mail server's fault: no point in tearing down a working IMAP session
-            # with escalating penalty, just give the scanner a minute and refetch.
-            logging.error("%s - retrying this account in %d s" % (e, CLAMD_RETRY_AFTER))
-            self.in_backoff = True
-            self.mark_activity()
-            self.event.wait(CLAMD_RETRY_AFTER)
-            self.in_backoff = False
             continue
           except Exception as e:
             logging.error("%s" % (e))
@@ -480,48 +452,6 @@ class Getmail(threading.Thread):
             self.imap.idle()
             self.check_imap_idle_response_counter_between_renew = 0
 
-    def clamd_scan_message(self, email_message):
-        """Scan one message over clamd's INSTREAM protocol.
-
-        Returns (virus_found, clamd_reply). Raises ClamdUnavailable when clamd cannot be
-        reached or the stream breaks: the caller must then neither deliver nor delete the
-        message. The old code returned False from inside the per-message loop, which
-        silently aborted the whole fetch round - with clamd down nothing was delivered at
-        all, and the IDLE loop carried on as if nothing had happened.
-        """
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            # Without a timeout a clamd that accepts the connection but never answers hangs
-            # this account thread forever; the watchdog would blame the IMAP connection.
-            s.settimeout(CLAMD_TIMEOUT)
-            try:
-                s.connect((self.clamd_hostname, self.clamd_port))
-            except socket.gaierror as e:
-                # A name that does not resolve is a configuration mistake, not a dead scanner, and the
-                # two common hostnames differ: mailcow's service is clamd-mailcow, the optional
-                # standalone service in docker-compose.yml is clamd.
-                raise ClamdUnavailable("clamd %s:%s does not resolve (%s) - in the mailcow network the ClamAV service is clamd-mailcow, the optional standalone one in docker-compose.yml is clamd" % (self.clamd_hostname, self.clamd_port, e))
-            except OSError as e:
-                raise ClamdUnavailable("clamd %s:%s not reachable (%s: %s)" % (self.clamd_hostname, self.clamd_port, type(e).__name__, e))
-            try:
-                email_bytes = email_message.as_bytes()
-                #Send start frame
-                s.send(b'nINSTREAM\n')
-                # Calculate total length
-                total_length = len(email_bytes)
-                # Loop through each chunk and send with its length
-                for i in range(0, total_length, self.clamd_max_chunk_size):
-                  chunk = email_bytes[i:i+self.clamd_max_chunk_size]
-                  chunk_length = struct.pack(b'!L', len(chunk))
-                  s.send(chunk_length + chunk)
-                #Send end frame
-                s.send(struct.pack(b'!L', 0))
-                #Get result
-                result = s.recv(4096).decode("utf-8").strip()
-            except (socket.error, BrokenPipeError) as e:
-                raise ClamdUnavailable("sending message to clamd failed (%s: %s)" % (type(e).__name__, e))
-        virus_found = ("FOUND" in result)
-        return virus_found, result
-
     def imap_fetch_mail(self):
         #check if connection is still active
         try:
@@ -550,48 +480,37 @@ class Getmail(threading.Thread):
           email_message = email.message_from_bytes(message_data[bytes(parts, "utf-8")])
           #logging.info("%s,%s,%s" % (uid, email_message.get('From'), email_message.get('Subject')) )
 
-          # Scan the attachments for viruses
-          virus_found = False
-          if self.clamd_active:
-            virus_found, clamd_result = self.clamd_scan_message(email_message)
-            if "OK" not in clamd_result and not virus_found:
-                logging.error("%s,%s,%s, %s" % (uid, email_message.get('From'), email_message.get('Subject'), clamd_result) + " |Error ClamAV." )
-                raise ClamdUnavailable("clamd answered %r instead of OK/FOUND" % clamd_result)
-            if virus_found:
-                logging.info("%s,%s,%s, %s" % (uid, email_message.get('From'), email_message.get('Subject'), clamd_result) + " |Email infected with virus, not sending." )
-
-          # Send mail if ok
-          if virus_found:
-            self.imap_delete_mail(uid)
+          # Deliver. There is no virus scan here on purpose: on the default lmtp path we hand
+          # the message to Dovecot's last hop, which is after mailcow's content checks, and on
+          # send_protocol smtp rspamd scans it before Postfix accepts. getmail does not run a
+          # second, weaker scanner of its own.
+          result = self.deliver_mail(email_message)
+          if result.ok:
+            if self.imap_move_enable:
+              self.imap_move_mail(uid)
+            else:
+              self.imap_delete_mail(uid)
+            delivered = True
+          elif result.status == 'permanent':
+            # Decided 2026-12-03: leave the message where it is and log the issue. Not
+            # moved to imap_move_folder, not deleted - the operator fixes the cause at
+            # the source (unknown mailbox, full mailbox, blocked sender) and the message
+            # is picked up after a config reload or container restart.
+            self.rejected_uids.add(uid)
+            if len(self.rejected_uids) > REJECTED_UIDS_MAX:
+              self.rejected_uids.discard(min(self.rejected_uids))
+            logging.error("%s,%s,%s |%s delivery permanently rejected, message left on "
+                          "the source server and not retried: %s" %
+                          (uid, email_message.get('From'), email_message.get('Subject'),
+                           self.send_protocol.upper(), result.detail))
             delivered = True
           else:
-            result = self.deliver_mail(email_message)
-            if result.ok:
-              if self.imap_move_enable:
-                self.imap_move_mail(uid)
-              else:
-                self.imap_delete_mail(uid)
-              delivered = True
-            elif result.status == 'permanent':
-              # Decided 2026-12-03: leave the message where it is and log the issue. Not
-              # moved to imap_move_folder, not deleted - the operator fixes the cause at
-              # the source (unknown mailbox, full mailbox, blocked sender) and the message
-              # is picked up after a config reload or container restart.
-              self.rejected_uids.add(uid)
-              if len(self.rejected_uids) > REJECTED_UIDS_MAX:
-                self.rejected_uids.discard(min(self.rejected_uids))
-              logging.error("%s,%s,%s |%s delivery permanently rejected, message left on "
-                            "the source server and not retried: %s" %
+            # Transient: the message stays on the source and the round is retried, so log
+            # the reason once per round - a relay that is down must be diagnosable.
+            logging.warning("%s,%s,%s |%s delivery failed, will retry: %s" %
                             (uid, email_message.get('From'), email_message.get('Subject'),
                              self.send_protocol.upper(), result.detail))
-              delivered = True
-            else:
-              # Transient: the message stays on the source and the round is retried, so log
-              # the reason once per round - a relay that is down must be diagnosable.
-              logging.warning("%s,%s,%s |%s delivery failed, will retry: %s" %
-                              (uid, email_message.get('From'), email_message.get('Subject'),
-                               self.send_protocol.upper(), result.detail))
-              transient_failures += 1
+            transient_failures += 1
 
         if transient_failures:
             # The failed messages are still on the source server, so retrying the round is
@@ -922,7 +841,7 @@ class AccountRegistry:
     def start_account(self, configparser_file, config_name):
         try:
             # The config keys are read here, in the calling thread. A section missing
-            # imap_hostname or imap_password (or a bad clamd_max_chunk_size) must not take the
+            # imap_hostname or imap_password (or a bad send_protocol) must not take the
             # other accounts down with it - restart: always turns one typo into a crash loop.
             getmail = Getmail(configparser_file, config_name)
         except Exception as e:

@@ -103,15 +103,6 @@ else
 fi
 echo "#smtp_recipient:   archive@example.org" >> "$TMP_FILE"
 echo "" >> "$TMP_FILE"
-echo "# In the mailcow network the ClamAV service is clamd-mailcow; the optional standalone service in" >> "$TMP_FILE"
-echo "# docker-compose.yml is named clamd. A hostname that does not resolve looks like a dead scanner." >> "$TMP_FILE"
-echo "# While clamd is unreachable mail is neither delivered nor deleted (it stays on the source" >> "$TMP_FILE"
-echo "# server and is retried), so turning this on makes delivery depend on ClamAV being healthy." >> "$TMP_FILE"
-echo "clamd_hostname:    clamd-mailcow" >> "$TMP_FILE"
-echo "clamd_port:        3310" >> "$TMP_FILE"
-echo "clamd_active:      False" >> "$TMP_FILE"
-echo "clamd_max_chunk_size: 10MB" >> "$TMP_FILE"
-echo "" >> "$TMP_FILE"
 
 # ---------------------------------------------------------------------------
 # The sync jobs

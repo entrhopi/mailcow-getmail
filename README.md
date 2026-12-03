@@ -74,11 +74,10 @@ section, not in `[DEFAULT]`: a value in `[DEFAULT]` is inherited by every sectio
 there sends all external accounts into a single mailbox - and if that mailbox does not exist, Dovecot
 refuses the mail and getmail retries it forever. A section with no recipient at all is refused at startup.
 
-Virus scanning is off by default (`clamd_active: False`). If you turn it on, set `clamd_hostname:` to
-the name of the ClamAV service in the network the container is in: **`clamd-mailcow`** inside the mailcow
-network (that is what `generate_config.sh` and `settings.ini.example` now write), or **`clamd`** if you
-uncommented the optional service in `docker-compose.yml`. While clamd is unreachable nothing is delivered
-and nothing is deleted, so a wrong hostname looks like a stopped import rather than a missing scanner.
+getmail does not run a virus scanner of its own. On the default `lmtp` path nothing scans the message;
+if you want virus and spam checks, use the `smtp` path below and let mailcow's rspamd do it once, for
+every mailbox, with the definitions mailcow already keeps up to date. See
+*Choosing the delivery path*.
 
 The config file holds one plaintext password per external account. Keep it `chmod 600` - it is
 bind-mounted into the container and it ends up in your backups.
@@ -173,6 +172,10 @@ SEND_PROTOCOL=smtp ./generate_config.sh     # default is lmtp
 Each generated section carries the recipient line of whichever protocol you chose, so switching paths means
 re-running the script with the other value rather than editing one line by hand.
 
+`smtp` is the only path where the mail is scanned for viruses. getmail deliberately has no clamd client of
+its own: a second scanner inside the importer would be weaker than mailcow's (no updated definitions of
+its own, no quarantine to put a finding in) and would have to be kept reachable and healthy by you.
+
 The trade-off is what happens to a message rspamd rejects: Postfix answers `5xx`, and getmail treats a `5xx`
 as a verdict, so the message stays on the source server and is logged once instead of being retried forever.
 `SMTP_HOSTNAME` / `SMTP_PORT` override where the `smtp` variant points, if your Postfix is not reachable as
@@ -263,7 +266,8 @@ Two consequences of that, both already set in the compose files:
 * the file must be readable by uid 2999, the user the container runs as. `generate_config.sh` chowns it to
   `2999:2999` when run as root (mode stays 600, so it is readable by the container and by root only).
 
-A section that cannot be started (missing `imap_password`, bad `clamd_max_chunk_size`) is reported as
+A section that cannot be started (missing `imap_password`, a `send_protocol` that is neither `lmtp` nor
+`smtp`) is reported as
 `account not started, unusable config section (...)`, makes the container unhealthy, and is retried when its
 settings change - not every 30 seconds.
 
@@ -305,8 +309,6 @@ nothing used to stop an account thread forever, with the container still reporti
 | `GETMAIL_IMAP_CONNECT_TIMEOUT=15` | seconds to establish the IMAP connection |
 | `GETMAIL_IMAP_READ_TIMEOUT=120` | seconds to wait for an IMAP reply (`search`/`fetch`/`noop`); `idle_check` manages its own timeout and is unaffected |
 | `GETMAIL_DELIVERY_TIMEOUT=30` | seconds for the LMTP/SMTP handover of one message |
-| `GETMAIL_CLAMD_TIMEOUT=30` | seconds for one clamd scan |
-| `GETMAIL_CLAMD_RETRY_AFTER=60` | seconds to wait before refetching when clamd is unreachable |
 | `GETMAIL_BACKOFF_STEP=60` / `GETMAIL_BACKOFF_MAX=900` | retry backoff grows `step * n^2` but is capped, with jitter so accounts do not retry in lockstep |
 | `GETMAIL_LOGIN_RETRY_AFTER=900` | fixed slow retry while the server rejects the credentials |
 | `GETMAIL_REJECTED_UIDS_MAX=1000` | how many UIDs per account are remembered as permanently rejected (5xx) so they are not fetched and re-attempted every round; oldest entries are dropped and simply get one more attempt |
@@ -318,9 +320,6 @@ Three behaviour rules, all of them "fail closed but loudly":
 - **A bad account section does not take the others down.** A section missing `imap_password` is logged,
   reported as unhealthy and skipped; the remaining accounts keep running. Fixing a typo does not need a
   restart of the others, and the container will not restart itself over it.
-- **If clamd is unreachable, mail is neither delivered nor deleted.** It stays on the source server and is
-  retried. The old code returned silently from the middle of the fetch loop, so with clamd down nothing at
-  all was delivered and nothing visible happened.
 - **A refused message is told apart from an unreachable relay.** A `5xx` reply (`User unknown in virtual
   mailbox table`, over quota `5.2.2`, a rspamd reject) is a verdict: the message is left on the source
   server, logged once as `delivery permanently rejected, message left on the source server and not
