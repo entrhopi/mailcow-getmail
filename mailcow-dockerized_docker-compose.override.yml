@@ -8,6 +8,8 @@ services:
         - TZ=${TZ:-Europe/Berlin}
         # true = follow settings.ini at runtime without restarting the container (see README)
         - CONFIG_AUTOUPDATE=false
+        # restart the container itself 60 s after its watchdog finds it unhealthy (see README)
+        - GETMAIL_EXIT_ON_UNHEALTHY=60
       volumes:
         # the whole conf directory, so generate_config.sh can replace settings.ini with an mv
         - /opt/mailcow-getmail/conf:/app/conf:rw

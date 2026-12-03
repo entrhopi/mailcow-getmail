@@ -292,11 +292,25 @@ Tunables (defaults shown), all environment variables:
 | `GETMAIL_HEARTBEAT_PATH=/tmp/heartbeat` | file the healthcheck looks at |
 | `GETMAIL_WATCHDOG_INTERVAL=30` | seconds between watchdog passes |
 | `GETMAIL_THREAD_STALE_AFTER=300` | seconds without progress before an account counts as stuck |
-| `GETMAIL_EXIT_ON_UNHEALTHY=0` | if > 0: seconds unhealthy before the container sends itself SIGTERM so the restart policy can act |
+| `GETMAIL_EXIT_ON_UNHEALTHY=0` | if > 0: seconds unhealthy before the container sends itself SIGTERM so the restart policy can act. Both compose files set `60` |
 | `GETMAIL_SHUTDOWN_TIMEOUT=35` | per-thread join budget on shutdown. It must be **larger than `GETMAIL_IDLE_CHECK_TIMEOUT`** (an in-flight `idle_check()` is a blocking read that nothing can interrupt) and **smaller than `stop_grace_period`** in the compose file, which is 45s |
 
-Docker does not restart an unhealthy container by itself: either act on the health status (monitoring,
-or an autoheal sidecar), or set `GETMAIL_EXIT_ON_UNHEALTHY=900` and let the container restart itself.
+Docker does not restart an unhealthy container by itself, so both compose files set
+`GETMAIL_EXIT_ON_UNHEALTHY=60`: once the watchdog has seen the container unhealthy for 60 seconds it
+sends itself SIGTERM, the main thread runs its normal shutdown, and `restart: always` brings it back.
+No autoheal sidecar, no external watcher.
+
+The value is **seconds, not a switch** (`true` is not accepted), and the watchdog counts in
+`GETMAIL_WATCHDOG_INTERVAL` (30 s) steps - so `1`, `30` and `45` all mean "restart at the first
+unhealthy pass", while `60` lets one pass clear on its own before committing to the restart. It is a
+delay *after* detection: a dead thread is detected on the next pass, a wedged one only after
+`GETMAIL_THREAD_STALE_AFTER` (300 s) without progress. Note Docker's own health status flips later
+still (`retries: 3` x `interval: 30s`), so the container usually fixes itself before `docker inspect`
+ever reports it unhealthy.
+
+The restart is only requested for problems a restart can fix. A config section the script could not
+use makes the container unhealthy but leaves the process alone, because restarting would just crash-loop
+on the same typo; the fix there is the config file, and the log says which section.
 
 # Timeouts, backoff and fail-closed behaviour
 

@@ -9,6 +9,8 @@ services:
         - TZ=${TZ:-Europe/Berlin}   # falls back to Europe/Berlin; set TZ in your environment (https://en.wikipedia.org/wiki/List_of_tz_database_time_zones) to change it
         # true = follow settings.ini at runtime without restarting the container (see README)
         - CONFIG_AUTOUPDATE=false
+        # restart the container itself 60 s after its watchdog finds it unhealthy (see README)
+        - GETMAIL_EXIT_ON_UNHEALTHY=60
       volumes:
         # the whole conf directory, so generate_config.sh can replace settings.ini with an mv
         - ./conf:/app/conf:rw
