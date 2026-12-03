@@ -142,14 +142,44 @@ cd /opt/mailcow-getmail
 ```
 
 It reads `/opt/mailcow-dockerized/mailcow.conf` for the mysql credentials and writes one section per job
-where `active = 0`, with `lmtp_recipient:` set to the mailcow mailbox of that job. The `[DEFAULT]` block it
-writes is laid out exactly like `conf/settings.ini.example` - same keys, same order, same comments - so a
-generated file and a hand-written one can be compared line by line. Two deliberate differences: the
-`lmtp_recipient:` line in `[DEFAULT]` stays commented out (every `[JOB_...]` section gets its own), and the
-`smtp_*` block (`piler`) is commented out because `send_protocol: lmtp` is what is active. The file is created
+where `active = 0`, with `lmtp_recipient:` (or `smtp_recipient:` when `SEND_PROTOCOL=smtp`) set to the
+mailcow mailbox of that job. Only the recipient of the active protocol is written: the app reads just that
+one, and a section that is missing it stops at startup with `no smtp_recipient configured, which
+send_protocol: smtp requires` instead of quietly delivering somewhere else. The `[DEFAULT]` block it writes
+is laid out exactly like
+`conf/settings.ini.example` - same keys, same order, same comments - so a generated file and a hand-written
+one can be compared line by line. Differences on purpose: the recipient line in `[DEFAULT]` stays
+commented out (every `[JOB_...]` section gets its own), and with `SEND_PROTOCOL=smtp` the `smtp_*` block is
+uncommented and points at `postfix-mailcow` instead of the `piler` example. The file is created
 `chmod 600`. Re-running the script overwrites `conf/settings.ini`, so edit the mailcow UI rather than the file.
 The new file is built next to the old one and moved into place with `mv`, which is atomic: a running
 getmail either sees the complete old file or the complete new one, never a half-written one.
+
+**Choosing the delivery path.** `send_protocol` decides what happens to a fetched message, and
+`generate_config.sh` takes it as an environment variable:
+
+```
+SEND_PROTOCOL=smtp ./generate_config.sh     # default is lmtp
+```
+
+* `lmtp` injects the message into Dovecot's LMTP (`dovecot-mailcow:24`). That is mailcow's **last** hop, so
+  the LDA plugins run - Sieve scripts, SOGo filters, out-of-office replies, quotas - but rspamd never sees
+  the message: no ClamAV, no spam score, no `X-Spam-Flag` for the "move to Junk" rule, no quarantine, and no
+  DKIM signing.
+* `smtp` hands it to `postfix-mailcow:25` instead, so it walks the same chain as mail arriving from the
+  internet - rspamd with ClamAV, the spam verdict, the quarantine - and Postfix then delivers it to that
+  same LMTP hop, so everything the `lmtp` path does still happens on top.
+
+Each generated section carries the recipient line of whichever protocol you chose, so switching paths means
+re-running the script with the other value rather than editing one line by hand.
+
+The trade-off is what happens to a message rspamd rejects: Postfix answers `5xx`, and getmail treats a `5xx`
+as a verdict, so the message stays on the source server and is logged once instead of being retried forever.
+`SMTP_HOSTNAME` / `SMTP_PORT` override where the `smtp` variant points, if your Postfix is not reachable as
+`postfix-mailcow:25`.
+
+The mailcow override in `mailcow-dockerized_docker-compose.override.yml` also waits for `postfix-mailcow` to
+start (`depends_on`), which matters for the `smtp` path and is harmless for `lmtp`.
 
 **Why `active = 0`.** mailcow runs the jobs it stores with `active = 1` itself, through its own imapsync
 runner. A job you want getmail to fetch has to stay switched off in the UI, otherwise both sides pull from

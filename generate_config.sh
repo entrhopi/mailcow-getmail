@@ -8,6 +8,19 @@ OUTPUT_FILE=./conf/settings.ini
 # file owned by root is unreadable to it, so when this script runs as root the file is handed
 # to that uid. Override with CONTAINER_UID=... if you build with a different UID.
 CONTAINER_UID=${CONTAINER_UID:-2999}
+# Which protocol the generated config uses, and where that protocol connects to. lmtp hands the
+# message to Dovecot's LMTP, which is mailcow's last hop and therefore skips rspamd entirely: no
+# ClamAV, no spam score, no quarantine, no DKIM signing of the injected mail. smtp hands it to
+# Postfix instead, so it walks the same chain as mail from the internet and ends at the same LMTP
+# hop afterwards - Sieve, SOGo filters and out-of-office replies still run.
+#   SEND_PROTOCOL=smtp ./generate_config.sh
+SEND_PROTOCOL=${SEND_PROTOCOL:-lmtp}
+SMTP_HOSTNAME=${SMTP_HOSTNAME:-postfix-mailcow}
+SMTP_PORT=${SMTP_PORT:-25}
+case "$SEND_PROTOCOL" in
+  lmtp|smtp) ;;
+  *) echo "SEND_PROTOCOL must be 'lmtp' or 'smtp', not '$SEND_PROTOCOL'." >&2; exit 1 ;;
+esac
 
 [ ! -f $MAILCOW_CONFIG_FILE ] && echo "Mailcow config not found. " && exit 1
 source $MAILCOW_CONFIG_FILE
@@ -19,9 +32,12 @@ source $MAILCOW_CONFIG_FILE
 # as well, in case an older run left a 0644 file behind.
 # The [DEFAULT] block below is laid out exactly like conf/settings.ini.example, same keys in
 # the same order with the same comments, so a generated file and a hand-written one can be
-# compared line by line. Two differences on purpose: lmtp_recipient stays commented out here
-# because every [JOB_...] section writes its own, and the smtp_* (piler) block is commented
-# out because send_protocol is lmtp.
+# compared line by line. Differences on purpose: the recipient line stays commented out here
+# because every [JOB_...] section writes its own, and with SEND_PROTOCOL=smtp the smtp_* block
+# is uncommented and points at postfix-mailcow instead of the piler example in the example file.
+# Each [JOB_...] section gets ONLY the recipient line of the active protocol: the app reads just
+# that one, and a section missing it must fail at startup with a clear message rather than
+# silently deliver somewhere else.
 umask 077
 mkdir -p "$(dirname "$OUTPUT_FILE")"
 # Build the new file next to the old one and mv it into place at the end. mv inside one
@@ -57,7 +73,7 @@ echo "#IDLE notification. Set it per account only for a provider that is slow wi
 echo "imap_idle_check_interval: 30" >> "$TMP_FILE"
 echo "" >> "$TMP_FILE"
 echo "#Only one is active: \"lmtp\" or \"smtp\"" >> "$TMP_FILE"
-echo "send_protocol:     lmtp" >> "$TMP_FILE"
+echo "send_protocol:     $SEND_PROTOCOL" >> "$TMP_FILE"
 echo "" >> "$TMP_FILE"
 echo "# The recipient of the ACTIVE protocol is required and must be a real mailbox on the receiving" >> "$TMP_FILE"
 echo "# server: Dovecot refuses mail for a mailbox that does not exist, getmail then keeps the message" >> "$TMP_FILE"
@@ -70,11 +86,21 @@ echo "lmtp_port:         24" >> "$TMP_FILE"
 echo "lmtp_debug:        False" >> "$TMP_FILE"
 echo "#lmtp_recipient:   bucket@example.org" >> "$TMP_FILE"
 echo "" >> "$TMP_FILE"
-echo "# Only used when send_protocol is smtp, e.g. an archiving box like piler. Leave this commented out" >> "$TMP_FILE"
-echo "# while send_protocol is lmtp, and set smtp_recipient per section for the same reason as above." >> "$TMP_FILE"
-echo "#smtp_hostname:    piler" >> "$TMP_FILE"
-echo "#smtp_port:        25" >> "$TMP_FILE"
-echo "#smtp_debug:       False" >> "$TMP_FILE"
+if [ "$SEND_PROTOCOL" = "smtp" ]; then
+  echo "# smtp goes to Postfix, so rspamd runs on the injected mail: ClamAV, the spam score, the" >> "$TMP_FILE"
+  echo "# Junk folder rule and the quarantine. Postfix delivers it to the Dovecot LMTP afterwards, so" >> "$TMP_FILE"
+  echo "# Sieve, SOGo filters and out-of-office replies still run. A virus or spam verdict comes back" >> "$TMP_FILE"
+  echo "# as a 5xx: the message stays on the source server and is logged once, it is not retried." >> "$TMP_FILE"
+  echo "smtp_hostname:     $SMTP_HOSTNAME" >> "$TMP_FILE"
+  echo "smtp_port:         $SMTP_PORT" >> "$TMP_FILE"
+  echo "smtp_debug:        False" >> "$TMP_FILE"
+else
+  echo "# Only used when send_protocol is smtp, e.g. an archiving box like piler. Leave this commented out" >> "$TMP_FILE"
+  echo "# while send_protocol is lmtp, and set smtp_recipient per section for the same reason as above." >> "$TMP_FILE"
+  echo "#smtp_hostname:    piler" >> "$TMP_FILE"
+  echo "#smtp_port:        25" >> "$TMP_FILE"
+  echo "#smtp_debug:       False" >> "$TMP_FILE"
+fi
 echo "#smtp_recipient:   archive@example.org" >> "$TMP_FILE"
 echo "" >> "$TMP_FILE"
 echo "# In the mailcow network the ClamAV service is clamd-mailcow; the optional standalone service in" >> "$TMP_FILE"
@@ -122,7 +148,7 @@ SELECT CONCAT_WS(CHAR(10),
   CONCAT('[JOB_' ,user2 ,'_' ,id ,']'),
   CONCAT('imap_hostname:     ', host1),
   CONCAT('imap_port:         ', port1),
-  CONCAT('lmtp_recipient:    ', user2),
+  IF('$SEND_PROTOCOL' = 'smtp', CONCAT('smtp_recipient:    ', user2), CONCAT('lmtp_recipient:    ', user2)),
   CONCAT('imap_username:     ', user1),
   CONCAT('imap_password:     ', password1),
   CONCAT('imap_ssl:          ', IF(IFNULL(enc1, 'TLS') = 'SSL', 'True', 'False')),
@@ -147,7 +173,7 @@ SELECT CONCAT_WS(CHAR(10),
   CONCAT('[JOB_' ,i.user2 ,'_' ,i.id ,']'),
   CONCAT('imap_hostname:     ', s.host1),
   CONCAT('imap_port:         ', s.port1),
-  CONCAT('lmtp_recipient:    ', i.user2),
+  IF('$SEND_PROTOCOL' = 'smtp', CONCAT('smtp_recipient:    ', i.user2), CONCAT('lmtp_recipient:    ', i.user2)),
   CONCAT('imap_username:     ', i.user1),
   CONCAT('imap_password:     ', i.password1),
   CONCAT('imap_ssl:          ', IF(IFNULL(s.enc1, 'TLS') = 'SSL', 'True', 'False')),
@@ -195,6 +221,8 @@ fi
 mv -f "$TMP_FILE" "$OUTPUT_FILE"
 trap - EXIT
 echo "Wrote $OUTPUT_FILE with mode 600 - it contains the external account passwords."
+echo "send_protocol: $SEND_PROTOCOL$( [ "$SEND_PROTOCOL" = smtp ] && echo " -> $SMTP_HOSTNAME:$SMTP_PORT" ) (SEND_PROTOCOL=lmtp|smtp to change it);"
+echo "every section got the recipient line for that protocol only - re-run with the other value if you flip it."
 echo "A getmail container with CONFIG_AUTOUPDATE=true picks the change up within"
 echo "GETMAIL_CONFIG_RELOAD_INTERVAL (default 30 s); 'docker kill --signal=HUP getmail' applies it"
 echo "immediately. It is false in the compose files, so unless you turned it on, restart the container."

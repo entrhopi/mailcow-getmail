@@ -16,6 +16,10 @@ services:
           condition: service_healthy
         dovecot-mailcow:
           condition: service_started
+        # only needed for send_protocol: smtp (SEND_PROTOCOL=smtp ./generate_config.sh), but
+        # harmless for lmtp: it merely orders the start so the relay exists when we get up
+        postfix-mailcow:
+          condition: service_started
       restart: always
       init: true               # PID 1: reaps zombies, forwards SIGTERM/SIGINT so shutdown is graceful
       stop_grace_period: 45s   # IMAP logout + LMTP quit on shutdown; must exceed GETMAIL_SHUTDOWN_TIMEOUT (35s), which covers one in-flight idle_check
